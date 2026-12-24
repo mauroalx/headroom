@@ -35,6 +35,17 @@ tar -xzf headroom-$V-x86_64-linux-musl.tar.gz
 sudo install -m755 headroom-$V-x86_64-linux-musl/headroom /usr/local/bin/
 ```
 
+Without root, install it for your user instead (make sure `~/.local/bin`
+is on your `PATH`):
+
+```sh
+install -D -m755 headroom-$V-x86_64-linux-musl/headroom ~/.local/bin/headroom
+```
+
+Run these steps in a directory where programs may be executed: on hosts
+that mount `/tmp` with `noexec`, extracting there and running the binary
+in place fails with "Permission denied".
+
 To also check that the archive was built by this repository's release
 workflow from a tagged commit (needs the GitHub CLI):
 
