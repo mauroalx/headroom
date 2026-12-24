@@ -796,14 +796,14 @@ fn bin_tty(bin: &Path, home: &Path, args: &[&str], input: &[u8]) -> Output {
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     let mut w = std::fs::File::from(master);
     w.write_all(input).unwrap();
-    Command::new(bin)
-        .args(args)
-        .env("HEADROOM_HOME", home)
-        .env("NO_COLOR", "1")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(std::process::Stdio::from(slave))
-        .output()
-        .expect("run headroom")
+    output_retrying(
+        Command::new(bin)
+            .args(args)
+            .env("HEADROOM_HOME", home)
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(std::process::Stdio::from(slave)),
+    )
 }
 
 fn review_count(home: &Path) -> usize {
@@ -920,14 +920,30 @@ fn installed_copy(tag: &str) -> (TempDir, PathBuf) {
     (d, bin)
 }
 
+/// Runs `cmd`, retrying while the binary is "text file busy". A copy we
+/// just wrote can be briefly held open for writing by a child that another
+/// test thread forked and has not yet exec'd; that is a property of the
+/// test harness, not of headroom.
+fn output_retrying(cmd: &mut Command) -> Output {
+    for _ in 0..200 {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r.expect("run headroom copy"),
+        }
+    }
+    panic!("binary stayed busy for 2s");
+}
+
 fn run_bin(bin: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(bin)
-        .args(args)
-        .env("HEADROOM_HOME", home)
-        .env("NO_COLOR", "1")
-        .env_remove("XDG_STATE_HOME")
-        .output()
-        .unwrap()
+    output_retrying(
+        Command::new(bin)
+            .args(args)
+            .env("HEADROOM_HOME", home)
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_STATE_HOME"),
+    )
 }
 
 #[test]
