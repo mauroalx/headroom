@@ -312,6 +312,27 @@ it.
 Each privilege level has its own store: reviews saved with `sudo` need
 `sudo headroom flush`. headroom keeps no state outside the store.
 
+### Uninstalling
+
+```sh
+sudo headroom uninstall --purge     # installed in /usr/local/bin, and remove root's store
+headroom uninstall --purge          # installed in ~/.local/bin
+```
+
+`uninstall` removes the binary it runs from. With `--purge` it also
+removes the store of the same privilege level, after stopping running
+campaigns. It deletes only files headroom created; anything else in the
+store directory is listed and kept. It asks first, as `flush` does.
+
+A binary in a system directory needs `sudo`: without it, uninstall says so
+and removes nothing. A store created with `sudo` also needs `sudo` to be
+removed. When the other privilege level has a store too, uninstall says
+where. A binary installed by a package manager is refused; remove it with
+that package manager.
+
+Without the command, removal is: delete the binary, then
+`/var/lib/headroom` (root) and `~/.local/state/headroom` (each user).
+
 ## 8. Remediation plans
 
 ```sh
@@ -598,6 +619,7 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `rules list` | List every check |
 | `rules explain RULE` | Criteria, sources and references of one check |
 | `flush` | Delete stored reviews and finished campaigns (asks first) |
+| `uninstall` | Remove the binary, and with `--purge` its stored data (asks first) |
 
 `headroom <command> --help` lists every option of a command.
 
@@ -621,7 +643,8 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `--output-dir DIR` | plan | Also write the plan as files to an empty directory |
 | `--older-than DURATION` | flush | Only delete data older than this |
 | `--all` | flush | Also stop running campaigns and delete everything |
-| `-y`, `--yes` | flush | Do not ask; required without a terminal |
+| `--purge` | uninstall | Also remove the store, stopping running campaigns |
+| `-y`, `--yes` | flush, uninstall | Do not ask; required without a terminal |
 | `--color WHEN` | all | `auto` (default), `always` or `never` |
 
 Durations accept `ms`, `s`, `m`, `h` and `d` (`90s`, `15m`, `2h`, `7d`);

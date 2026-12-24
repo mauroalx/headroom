@@ -102,6 +102,9 @@ workflow from a tagged commit (needs the GitHub CLI):
 gh attestation verify headroom-$V-x86_64-linux-musl.tar.gz --repo mauroalx/headroom
 ```
 
+To remove it later: `sudo headroom uninstall --purge` (or without `sudo`
+for a per-user install).
+
 To build from source instead, see [Building from source](#building-from-source).
 
 ## Quick start
