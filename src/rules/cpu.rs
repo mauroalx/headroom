@@ -78,7 +78,7 @@ impl Rule for Throttling {
                 id,
                 Outcome::NotApplicable,
                 Scope::Host,
-                "No cgroup has a CPU quota",
+                format!("No cgroup{} has a CPU quota", ctx.in_focus_suffix()),
             )];
         }
         if !ctx.windowed() {

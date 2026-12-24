@@ -244,6 +244,9 @@ impl Rule for FdUsage {
             return Vec::new();
         };
         let mut out = Vec::new();
+        // Healthy processes grouped by prefork master (nginx, gunicorn,
+        // php-fpm workers): one line per group instead of one per worker.
+        let mut healthy: BTreeMap<u32, Vec<(&ProcessInfo, u64, u64)>> = BTreeMap::new();
         for p in service_processes(ctx) {
             let scope = process_scope(p);
             let soft = soft_nofile(p);
@@ -268,6 +271,10 @@ impl Rule for FdUsage {
                 ),
                 (FdState::Counted { open, .. }, Some(Some(limit))) => {
                     let used = pct(*open as f64, limit as f64);
+                    if used < 70.0 {
+                        healthy.entry(group_root(table, p).pid).or_default().push((p, *open, limit));
+                        continue;
+                    }
                     let (outcome, title) = if used >= 95.0 {
                         (Outcome::ConfirmedIssue, format!("{} at {:.0}% of its open-file limit", p.comm, used))
                     } else if used >= 70.0 {
@@ -286,6 +293,9 @@ impl Rule for FdUsage {
                     out.push(f);
                 }
             }
+        }
+        for (root, members) in healthy {
+            out.push(healthy_fd_group(table, root, &members));
         }
         // Processes outside the service set: report only problems, plus one
         // aggregate blind-spot line so nothing is silently skipped.
@@ -549,6 +559,55 @@ fn per_connection_finding(id: &str, p: &ProcessInfo, scope: Scope) -> Option<Fin
         .evidence("soft limit", fmt_limit(soft), "/proc/<pid>/limits")
         .note(kind.note),
     )
+}
+
+/// One healthy FD-001 finding for a process, or for a prefork group
+/// reported by its busiest member.
+fn healthy_fd_group(t: &ProcessTable, root: u32, members: &[(&ProcessInfo, u64, u64)]) -> Finding {
+    let id = FD_USAGE.id;
+    let &(p, open, limit) = members
+        .iter()
+        .max_by_key(|(_, open, limit)| open.saturating_mul(10_000).checked_div(*limit).unwrap_or(0))
+        .expect("group has at least one member");
+    let used = pct(open as f64, limit as f64);
+    let mut f = if members.len() == 1 {
+        Finding::new(
+            id,
+            Outcome::Healthy,
+            process_scope(p),
+            format!(
+                "{}: {} open files of {} ({:.0}%)",
+                p.comm,
+                fmt_int(open),
+                fmt_int(limit),
+                used
+            ),
+        )
+    } else {
+        let scope = t.get(root).map_or_else(|| process_scope(p), process_scope);
+        Finding::new(
+            id,
+            Outcome::Healthy,
+            scope,
+            format!(
+                "{} (pid {root} and {} more): at most {} open files of {} ({:.0}%)",
+                p.comm,
+                members.len() - 1,
+                fmt_int(open),
+                fmt_int(limit),
+                used
+            ),
+        )
+        .evidence("busiest member", format!("pid {}", p.pid), "/proc/<pid>/fd")
+    };
+    f = f
+        .evidence("open descriptors", fmt_int(open), "/proc/<pid>/fd")
+        .evidence(
+            "soft limit (Max open files)",
+            fmt_int(limit),
+            "/proc/<pid>/limits",
+        );
+    f
 }
 
 fn children_index(t: &ProcessTable) -> BTreeMap<u32, Vec<&ProcessInfo>> {
@@ -870,6 +929,47 @@ mod tests {
             k.listener_proc(400, comm, Some("ssh.service"), 22, counted(), Some(soft));
             assert_eq!(k.run(&FdLowLimit)[0].outcome, exp, "{comm} {soft}");
         }
+    }
+
+    #[test]
+    fn healthy_prefork_group_is_one_fd001_line_but_problems_stay_per_process() {
+        let c = |open| FdState::Counted {
+            open,
+            listener_inodes: vec![],
+        };
+        let mut k = Kit::new();
+        k.listener_proc(100, "nginx", Some("nginx.service"), 443, c(73), Some(1024));
+        for (pid, open) in [(101, 43), (102, 56), (103, 43)] {
+            k.proc(pid, "nginx", Some("nginx.service"), c(open), Some(1024))
+                .set_ppid(pid, 100);
+        }
+        // A fourth worker near its limit must still be reported on its own.
+        k.proc(104, "nginx", Some("nginx.service"), c(1000), Some(1024))
+            .set_ppid(104, 100);
+        // Workers share the master's listening socket.
+        let inode = k.inv.listeners.as_ref().unwrap()[0].inode;
+        for pid in [101, 102, 103, 104] {
+            k.own(inode, pid);
+        }
+        let f = k.run(&FdUsage);
+        let healthy: Vec<_> = f.iter().filter(|f| f.outcome == Outcome::Healthy).collect();
+        assert_eq!(healthy.len(), 1, "{f:#?}");
+        assert_eq!(
+            healthy[0].title,
+            "nginx (pid 100 and 3 more): at most 73 open files of 1,024 (7%)"
+        );
+        assert!(
+            f.iter().any(
+                |f| f.outcome == Outcome::ConfirmedIssue && f.title.starts_with("nginx at 98%")
+            )
+        );
+        // A lone process keeps the single-process title.
+        let mut k = Kit::new();
+        k.listener_proc(200, "redis-server", None, 6379, c(10), Some(1024));
+        assert_eq!(
+            k.run(&FdUsage)[0].title,
+            "redis-server: 10 open files of 1,024 (1%)"
+        );
     }
 
     #[test]

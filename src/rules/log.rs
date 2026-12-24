@@ -75,7 +75,10 @@ fn label(l: &TrackedLog) -> String {
 }
 
 fn days(s: f64) -> String {
-    if s >= 2.0 * 86_400.0 {
+    const YEAR: f64 = 365.25 * 86_400.0;
+    if s >= 2.0 * YEAR {
+        format!("about {:.0} years", s / YEAR)
+    } else if s >= 2.0 * 86_400.0 {
         format!("about {:.0} days", s / 86_400.0)
     } else {
         format!("about {}", fmt_duration_ms((s * 1000.0) as u64))
@@ -245,9 +248,11 @@ impl Rule for Unrotated {
                     avail.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
                     format!("statvfs({mount})"),
                 );
-                if outcome == Outcome::ProbableIssue {
+                if window_ms < CONFIRM_WINDOW_MS {
                     f = f.note(format!(
-                        "Measured over {}: confirm the rate across a busy period with `headroom watch --duration 1h`.",
+                        "Rate measured over {} only, so the deadline is a rough estimate: log traffic varies \
+                         a lot from second to second. `headroom watch --duration 1h` across a busy period \
+                         gives a reliable one.",
                         fmt_duration_ms(window_ms)
                     ));
                 }
@@ -919,5 +924,16 @@ mod tests {
             })
             .collect();
         assert_eq!(rules, vec!["/var/log/app.log"]);
+    }
+
+    #[test]
+    fn deadline_wording_boundaries() {
+        let day = 86_400.0;
+        let year = 365.25 * day;
+        assert_eq!(days(day), "about 24h00m");
+        assert_eq!(days(2.0 * day), "about 2 days");
+        assert_eq!(days(2.0 * year - 1.0), "about 730 days");
+        assert_eq!(days(2.0 * year), "about 2 years");
+        assert_eq!(days(15_596.0 * day), "about 43 years");
     }
 }

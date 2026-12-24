@@ -79,6 +79,23 @@ impl Context<'_> {
     pub fn windowed(&self) -> bool {
         self.observation.has_window()
     }
+
+    /// `" in focus (--port 443)"` when the review is focused, else `""`.
+    /// Used where "nothing found" would otherwise read as host-wide.
+    pub fn in_focus_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(s) = &self.focus.service {
+            parts.push(format!("--service {s}"));
+        }
+        if let Some(p) = self.focus.port {
+            parts.push(format!("--port {p}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" in focus ({})", parts.join(", "))
+        }
+    }
 }
 
 /// All built-in rules, in report order.

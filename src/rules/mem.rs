@@ -483,7 +483,10 @@ impl Rule for ForkOvercommit {
                 id,
                 Outcome::NotApplicable,
                 Scope::Host,
-                "No fork-snapshot workload (Redis) detected",
+                format!(
+                    "No fork-snapshot workload (Redis) detected{}",
+                    ctx.in_focus_suffix()
+                ),
             )];
         }
         let Some(mode) = ctx
@@ -606,7 +609,10 @@ impl Rule for Thp {
                 id,
                 Outcome::NotApplicable,
                 Scope::Host,
-                format!("THP enabled={enabled}; no THP-sensitive database detected"),
+                format!(
+                    "THP enabled={enabled}; no THP-sensitive database detected{}",
+                    ctx.in_focus_suffix()
+                ),
             )];
         }
         let names = sensitive
@@ -696,7 +702,7 @@ impl Rule for MapCount {
                 id,
                 Outcome::NotApplicable,
                 Scope::Host,
-                "No mmap-heavy engine detected",
+                format!("No mmap-heavy engine detected{}", ctx.in_focus_suffix()),
             )];
         };
         let Some(v) = ctx.inventory.sysctl_u64("vm.max_map_count") else {

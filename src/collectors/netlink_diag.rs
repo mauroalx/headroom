@@ -40,6 +40,15 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// `tcp 0.0.0.0:443` or `tcp6 [::]:443`.
+    pub fn endpoint(&self) -> String {
+        if self.addr.contains(':') {
+            format!("{} [{}]:{}", self.proto(), self.addr, self.port)
+        } else {
+            format!("{} {}:{}", self.proto(), self.addr, self.port)
+        }
+    }
+
     pub fn proto(&self) -> &'static str {
         if self.family == libc::AF_INET6 as u8 {
             "tcp6"
