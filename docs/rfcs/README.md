@@ -53,3 +53,4 @@ Statuses: `Draft` · `Accepted` · `Rejected` · `Implemented` · `Superseded`.
 | [0002](0002-cgroup-v1.md) | Analyse cgroup v1 and hybrid hosts | Implemented |
 | [0003](0003-log-growth.md) | Detect logs that grow without rotation | Implemented |
 | [0004](0004-release-automation.md) | Automated releases with binaries, checksums and provenance | Implemented |
+| [0005](0005-flush.md) | `headroom flush` to delete stored reviews and campaign data | Implemented |

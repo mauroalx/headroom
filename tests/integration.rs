@@ -771,3 +771,138 @@ fn golden_log_growth_scenario() {
         outcomes(&r, "LOG-002")
     );
 }
+
+/// Runs headroom with a pseudo-terminal as stdin and `input` typed into it.
+fn headroom_tty(home: &Path, args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two descriptors we take ownership of below.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: fresh descriptors from openpty, owned exactly once.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut w = std::fs::File::from(master);
+    w.write_all(input).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_headroom"))
+        .args(args)
+        .env("HEADROOM_HOME", home)
+        .env("NO_COLOR", "1")
+        .env_remove("XDG_STATE_HOME")
+        .stdin(std::process::Stdio::from(slave))
+        .output()
+        .expect("run headroom")
+}
+
+fn review_count(home: &Path) -> usize {
+    json_of(&headroom(home, &["reviews", "--json"]))
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn flush_asks_first_and_refuses_without_a_terminal() {
+    let home = TempDir::new("flush");
+    // No store at all: nothing to do, success.
+    let none = headroom(&home.0, &["flush", "--yes"]);
+    assert!(none.status.success());
+    assert!(String::from_utf8_lossy(&none.stdout).contains("Nothing to delete"));
+
+    let save = || {
+        assert!(
+            headroom(&home.0, &["--sysroot", FIXTURE, "inspect"])
+                .status
+                .success()
+        );
+    };
+    save();
+    save();
+    assert_eq!(review_count(&home.0), 2);
+
+    // Piped stdin without --yes: refused, nothing deleted.
+    let piped = headroom(&home.0, &["flush"]);
+    assert_eq!(piped.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&piped.stderr).contains("not a terminal"));
+    assert_eq!(review_count(&home.0), 2);
+
+    // Terminal answers: anything but y/yes aborts; end of input aborts.
+    for input in [&b"n\n"[..], b"\n", b"yess\n", b"\x04"] {
+        let o = headroom_tty(&home.0, &["flush"], input);
+        assert_eq!(o.status.code(), Some(1), "{input:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("[y/N]"));
+        assert_eq!(review_count(&home.0), 2, "{input:?} must not delete");
+    }
+    let o = headroom_tty(&home.0, &["flush"], b"yes\n");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Deleted 2 review(s)"));
+    assert_eq!(review_count(&home.0), 0);
+
+    // --yes works without a terminal; --all and --older-than conflict.
+    save();
+    assert!(
+        headroom(&home.0, &["flush", "--yes", "--older-than", "1d"])
+            .status
+            .success()
+    );
+    // The fixture review carries the fixture's fixed clock (2026-12-25), so
+    // it is newer than "1 day ago" and must survive --older-than.
+    assert_eq!(review_count(&home.0), 1);
+    let both = headroom(&home.0, &["flush", "--all", "--older-than", "1d"]);
+    assert_eq!(both.status.code(), Some(2));
+}
+
+#[test]
+fn flush_keeps_running_campaigns_unless_all() {
+    let home = TempDir::new("flush-all");
+    let started = headroom(
+        &home.0,
+        &["watch", "--detach", "--duration", "10m", "--interval", "1s"],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let text = String::from_utf8(started.stdout).unwrap();
+    let pid: i32 = text
+        .split("(pid ")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let alive = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            !s.rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        })
+    };
+
+    let o = headroom(&home.0, &["flush", "--yes"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Nothing to delete"));
+    assert!(alive(), "a plain flush must not stop a running campaign");
+
+    let o = headroom(&home.0, &["flush", "--all", "--yes"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!alive(), "--all stops the campaign");
+    let status = String::from_utf8(headroom(&home.0, &["watch", "status"]).stdout).unwrap();
+    assert!(
+        !status.contains("running") && !status.contains("finished"),
+        "{status}"
+    );
+    assert_eq!(review_count(&home.0), 0, "its final review is deleted too");
+    let leftovers: Vec<_> = std::fs::read_dir(home.0.join("campaigns"))
+        .unwrap()
+        .collect();
+    assert!(leftovers.is_empty(), "campaign directories removed");
+}

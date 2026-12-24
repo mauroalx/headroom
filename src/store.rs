@@ -61,6 +61,23 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// What `flush` will delete. Built by [`Store::flush_plan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlushPlan {
+    pub reviews: Vec<String>,
+    pub campaigns: Vec<String>,
+    /// Campaigns kept because they are still running (or unreadable).
+    pub kept_campaigns: Vec<String>,
+    /// Stored bytes of the selected rows (before compaction).
+    pub bytes: u64,
+}
+
+impl FlushPlan {
+    pub fn is_empty(&self) -> bool {
+        self.reviews.is_empty() && self.campaigns.is_empty()
+    }
+}
+
 /// Resolves the store directory: `$HEADROOM_HOME`, else `/var/lib/headroom`
 /// for root, else `$XDG_STATE_HOME/headroom` or `~/.local/state/headroom`.
 pub fn default_dir(euid_root: bool) -> Result<PathBuf, String> {
@@ -435,6 +452,130 @@ impl Store {
                 (id, h)
             })
             .collect())
+    }
+
+    /// Directory holding the database and campaign log directories.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Bytes used by the database and its WAL and shared-memory files.
+    pub fn db_bytes(&self) -> u64 {
+        let size = |suffix: &str| {
+            fs::metadata(self.dir.join(format!("{DB_FILE}{suffix}")))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        size("") + size("-wal") + size("-shm")
+    }
+
+    /// Selects what `flush` would delete, without deleting anything.
+    ///
+    /// Reviews are selected when created before `cutoff_ms` (all when
+    /// `None`). Campaigns are selected when started before `cutoff_ms` and
+    /// `keep(id, state)` is false; `state` is `None` when the stored state
+    /// is unreadable or oversized.
+    pub fn flush_plan(
+        &self,
+        cutoff_ms: Option<u64>,
+        keep: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<FlushPlan, String> {
+        let conn = self.conn()?;
+        let cutoff = cutoff_ms.map(|c| i64::try_from(c).unwrap_or(i64::MAX));
+        let mut plan = FlushPlan::default();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, octet_length(header) + octet_length(body) FROM reviews
+                 WHERE ?1 IS NULL OR coalesce(json_extract(header, '$.created_unix_ms'), 0) < ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .and_then(|r| r.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| e.to_string())?;
+        for (id, bytes) in rows {
+            plan.bytes = plan.bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
+            plan.reviews.push(id);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id,
+                        CASE WHEN octet_length(c.state) <= ?2 THEN c.state END,
+                        octet_length(c.state)
+                          + (SELECT coalesce(sum(octet_length(body)), 0) FROM samples WHERE campaign = c.id)
+                 FROM campaigns c
+                 WHERE ?1 IS NULL
+                    OR coalesce(CASE WHEN json_valid(c.state) THEN json_extract(c.state, '$.started_unix_ms') END, 0) < ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![cutoff, MAX_SMALL_BYTES], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .and_then(|r| r.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| e.to_string())?;
+        for (id, state, bytes) in rows {
+            if keep(&id, state.as_deref()) {
+                plan.kept_campaigns.push(id);
+            } else {
+                plan.bytes = plan.bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
+                plan.campaigns.push(id);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Deletes exactly what `plan` lists (rows added since it was made are
+    /// untouched), compacts the database and removes the deleted campaigns'
+    /// directories. Returns the database bytes freed on disk.
+    pub fn flush(&self, plan: &FlushPlan) -> Result<u64, String> {
+        let before = self.db_bytes();
+        let conn = self.conn()?;
+        let ctx = |e: rusqlite::Error| format!("{}: {e}", self.db().display());
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(ctx)?;
+        let res = (|| -> rusqlite::Result<()> {
+            let mut del_review = conn.prepare("DELETE FROM reviews WHERE id = ?1")?;
+            for id in &plan.reviews {
+                del_review.execute([id])?;
+            }
+            let mut del_samples = conn.prepare("DELETE FROM samples WHERE campaign = ?1")?;
+            let mut del_campaign = conn.prepare("DELETE FROM campaigns WHERE id = ?1")?;
+            for id in &plan.campaigns {
+                del_samples.execute([id])?;
+                del_campaign.execute([id])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(ctx)?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(ctx(e));
+            }
+        }
+        // VACUUM rewrites the file so freed pages return to the filesystem;
+        // the checkpoint empties the WAL that held the deleted pages.
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(ctx)?;
+        drop(conn);
+        let dir = self.dir.join("campaigns");
+        for id in &plan.campaigns {
+            if !valid_id(id) {
+                continue;
+            }
+            match fs::remove_dir_all(dir.join(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", dir.join(id).display())),
+            }
+        }
+        Ok(before.saturating_sub(self.db_bytes()))
     }
 
     /// Directory for per-campaign log files (`watch.log`).
@@ -968,6 +1109,88 @@ mod tests {
         assert!(
             on_disk <= budget + budget / 4 + (5 << 20),
             "{on_disk} bytes on disk for a {budget}-byte budget"
+        );
+    }
+
+    #[test]
+    fn flush_selects_by_age_keeps_what_policy_keeps_and_shrinks_the_file() {
+        let fx = FixtureDir::new("store-flush");
+        let st = Store::open(fx.dir().to_path_buf()).unwrap();
+        for (id, ms) in [
+            ("20261201-a", 1_000u64),
+            ("20261201-b", 2_000),
+            ("20261201-c", 3_000),
+        ] {
+            let mut r = review(id);
+            r.created_unix_ms = ms;
+            st.save(&mut r).unwrap();
+        }
+        let state = |status: &str, started: u64| serde_json::json!({ "status": status, "started_unix_ms": started });
+        let mut old = st
+            .create_campaign("c-old", &state("finished", 1_000), 1 << 30)
+            .unwrap();
+        let big = Sample {
+            gauges: (0..2000).map(|i| (format!("g{i}"), i as f64)).collect(),
+            ..Default::default()
+        };
+        for _ in 0..50 {
+            old.append(&big).unwrap();
+        }
+        drop(old);
+        st.create_campaign("c-run", &state("running", 1_000), 1 << 20)
+            .unwrap();
+        st.create_campaign("c-new", &state("finished", 9_000), 1 << 20)
+            .unwrap();
+        std::fs::create_dir_all(fx.dir().join("campaigns/c-old")).unwrap();
+        std::fs::write(fx.dir().join("campaigns/c-old/watch.log"), "x").unwrap();
+        std::fs::create_dir_all(fx.dir().join("campaigns/c-run")).unwrap();
+
+        let keep = |_: &str, s: Option<&str>| s.is_some_and(|s| s.contains("\"running\""));
+        // Cutoff 2000: strictly older only (1000), not the one at 2000.
+        let p = st.flush_plan(Some(2_000), &keep).unwrap();
+        assert_eq!(p.reviews, vec!["20261201-a".to_string()]);
+        assert_eq!(p.campaigns, vec!["c-old".to_string()]);
+        assert_eq!(p.kept_campaigns, vec!["c-run".to_string()]);
+        let p2001 = st.flush_plan(Some(2_001), &keep).unwrap();
+        assert_eq!(
+            p2001.reviews.len(),
+            2,
+            "cutoff + 1 ms includes the 2000 review"
+        );
+
+        let before = st.db_bytes();
+        let freed = st.flush(&p).unwrap();
+        assert!(
+            freed > 0 && st.db_bytes() < before,
+            "freed {freed}, {before} -> {}",
+            st.db_bytes()
+        );
+        assert!(
+            !fx.dir().join("campaigns/c-old").exists(),
+            "watch.log removed with its campaign"
+        );
+        assert!(
+            fx.dir().join("campaigns/c-run").exists(),
+            "kept campaign untouched"
+        );
+        assert!(st.load("20261201-a").is_err());
+        assert!(st.load("20261201-b").is_ok());
+        assert!(st.campaign_state::<serde_json::Value>("c-run").is_ok());
+
+        // A review saved after the plan was made is not deleted by it.
+        let all = st.flush_plan(None, &|_, _| false).unwrap();
+        st.save(&mut review("20261201-late")).unwrap();
+        st.flush(&all).unwrap();
+        assert!(st.load("20261201-late").is_ok());
+        assert_eq!(
+            st.flush_plan(None, &|_, _| false).unwrap().reviews,
+            vec!["20261201-late".to_string()]
+        );
+        assert!(
+            st.flush_plan(None, &|_, _| false)
+                .unwrap()
+                .campaigns
+                .is_empty()
         );
     }
 }

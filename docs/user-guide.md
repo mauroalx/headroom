@@ -290,7 +290,27 @@ tag. The `FAIL` column counts confirmed and probable issues together, and
 A review is a snapshot of what headroom saw and concluded at that moment.
 Showing it again later does not re-read the host.
 
-To start over, delete the store directory. headroom keeps no other state.
+### Cleaning up: `flush`
+
+Long `watch` campaigns store every raw sample (up to `--max-storage` each),
+so the store can grow to hundreds of megabytes. `flush` deletes stored
+data and shrinks the database file:
+
+```sh
+headroom flush                      # all reviews and finished campaigns
+headroom flush --older-than 30d     # only data older than 30 days
+sudo headroom flush --all           # also stop running campaigns, then delete everything
+```
+
+It first prints the store path and what it will delete, then asks
+`Delete? [y/N]`; only `y` or `yes` proceeds. Without a terminal (in a
+script or a pipe) it refuses unless `--yes` is given. Running campaigns
+are never touched without `--all`, and neither are stale ones until they
+are concluded with `watch stop`. A campaign's `watch.log` is deleted with
+it.
+
+Each privilege level has its own store: reviews saved with `sudo` need
+`sudo headroom flush`. headroom keeps no state outside the store.
 
 ## 8. Remediation plans
 
@@ -577,6 +597,7 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `plan ID` | Remediation blueprint for a review |
 | `rules list` | List every check |
 | `rules explain RULE` | Criteria, sources and references of one check |
+| `flush` | Delete stored reviews and finished campaigns (asks first) |
 
 `headroom <command> --help` lists every option of a command.
 
@@ -598,6 +619,9 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `--redact` | inspect, review show | Remove identifying and secret-looking values |
 | `-v`, `--verbose` | inspect, review show, review diff | Show everything |
 | `--output-dir DIR` | plan | Also write the plan as files to an empty directory |
+| `--older-than DURATION` | flush | Only delete data older than this |
+| `--all` | flush | Also stop running campaigns and delete everything |
+| `-y`, `--yes` | flush | Do not ask; required without a terminal |
 | `--color WHEN` | all | `auto` (default), `always` or `never` |
 
 Durations accept `ms`, `s`, `m`, `h` and `d` (`90s`, `15m`, `2h`, `7d`);

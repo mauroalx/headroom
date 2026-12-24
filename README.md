@@ -126,6 +126,10 @@ sudo headroom watch --duration 24h --detach
 sudo headroom watch status
 ```
 
+Campaigns store raw samples; when you are done, `sudo headroom flush`
+deletes stored reviews and finished campaigns after asking for
+confirmation.
+
 The [user guide](docs/user-guide.md) covers every command and option,
 reading the output, privileges, plans, JSON output and troubleshooting.
 

@@ -64,6 +64,21 @@ pub enum Command {
     /// Browse the built-in diagnostic rules.
     #[command(subcommand)]
     Rules(RulesCmd),
+    /// Delete stored reviews and finished campaigns (asks first).
+    Flush(FlushArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct FlushArgs {
+    /// Only delete reviews and campaigns older than this, e.g. `30d`.
+    #[arg(long, value_name = "DURATION", conflicts_with = "all")]
+    pub older_than: Option<String>,
+    /// Also stop running campaigns, then delete everything.
+    #[arg(long)]
+    pub all: bool,
+    /// Do not ask for confirmation (required when stdin is not a terminal).
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -331,6 +346,7 @@ pub fn run(cli: Cli) -> Result<u8, String> {
             Ok(EXIT_OK)
         }
         Command::Plan(a) => plan(a),
+        Command::Flush(a) => flush(a),
         Command::Rules(RulesCmd::List { json: as_json }) => {
             if as_json {
                 let v: Vec<_> = registry::all().iter().map(|r| r.meta()).collect();
@@ -571,10 +587,118 @@ fn plan(a: PlanArgs) -> Result<u8, String> {
     Ok(EXIT_OK)
 }
 
+/// Whether a confirmation answer means yes (`y` or `yes`, any case).
+fn confirmed(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Asks on stderr and reads one line from stdin. `Ok(false)` on anything
+/// but yes, including end of input. Refuses without a terminal so that a
+/// deletion never depends on whatever happens to be piped in.
+fn ask(question: &str) -> Result<bool, String> {
+    // SAFETY: isatty only inspects the descriptor.
+    if unsafe { libc::isatty(0) } != 1 {
+        return Err(
+            "standard input is not a terminal; pass --yes to confirm non-interactively".into(),
+        );
+    }
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the answer: {e}"))?;
+    Ok(confirmed(&line))
+}
+
+fn flush(a: FlushArgs) -> Result<u8, String> {
+    let dir = store::default_dir(euid_root())?;
+    if !dir.join(store::DB_FILE).is_file() {
+        out(&format!(
+            "Nothing to delete: no store in {}.\n",
+            dir.display()
+        ))?;
+        return Ok(EXIT_OK);
+    }
+    let store = Store::existing(dir)?;
+    let cutoff = match &a.older_than {
+        Some(v) => {
+            let age = duration_in("older-than", v, 1_000, 3650 * 86_400_000)?;
+            Some(
+                crate::sysroot::Sysroot::host()
+                    .wall_unix_ms()
+                    .saturating_sub(age),
+            )
+        }
+        None => None,
+    };
+    let keep = |_: &str, state: Option<&str>| !a.all && watch::keep_on_flush(state);
+    let plan = store.flush_plan(cutoff, &keep)?;
+    let running = if a.all {
+        watch::running_campaigns(&store)?
+    } else {
+        Vec::new()
+    };
+    let mut summary = format!(
+        "Store: {}\nTo delete: {} review(s), {} campaign(s), {} stored\n",
+        store.dir().display(),
+        plan.reviews.len(),
+        plan.campaigns.len(),
+        util::fmt_bytes(plan.bytes)
+    );
+    if !running.is_empty() {
+        summary.push_str(&format!(
+            "Running campaigns to stop first: {}\n",
+            running.join(", ")
+        ));
+    }
+    if !plan.kept_campaigns.is_empty() {
+        summary.push_str(&format!(
+            "Kept (running or not yet concluded; use --all to include): {}\n",
+            plan.kept_campaigns.join(", ")
+        ));
+    }
+    if plan.is_empty() && running.is_empty() {
+        out(&summary)?;
+        out("Nothing to delete.\n")?;
+        return Ok(EXIT_OK);
+    }
+    eprint!("{summary}");
+    if !a.yes && !ask("Delete?")? {
+        eprintln!("Aborted; nothing was deleted.");
+        return Ok(EXIT_ERROR);
+    }
+    let plan = if a.all {
+        watch::stop_all(&store, &running)?;
+        // Stopped campaigns just saved their final reviews: --all deletes
+        // everything that exists now.
+        store.flush_plan(None, &|_, _| false)?
+    } else {
+        plan
+    };
+    let freed = store.flush(&plan)?;
+    out(&format!(
+        "Deleted {} review(s) and {} campaign(s); the database shrank by {}.\n",
+        plan.reviews.len(),
+        plan.campaigns.len(),
+        util::fmt_bytes(freed)
+    ))?;
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn only_y_or_yes_confirms() {
+        for yes in ["y", "Y", "yes", "YES", " yes\n", "y\r\n"] {
+            assert!(confirmed(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "ye", "yess", "yes please", "s", "sim"] {
+            assert!(!confirmed(no), "{no:?}");
+        }
+    }
 
     /// Every command and every visible argument carries help text, so
     /// `--help` is a complete reference.
