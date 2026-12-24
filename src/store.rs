@@ -61,6 +61,73 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// Whether a store exists in `dir`, distinguishing "absent" from "exists
+/// but this user cannot reach it" (typically created by root with sudo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    Absent,
+    Inaccessible(String),
+}
+
+pub fn presence(dir: &Path) -> Presence {
+    match fs::metadata(dir.join(DB_FILE)) {
+        Ok(m) if m.is_file() => Presence::Present,
+        Ok(_) => Presence::Inaccessible(format!("{DB_FILE} is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Presence::Absent,
+        Err(e) => Presence::Inaccessible(e.to_string()),
+    }
+}
+
+/// Error text for a store this user cannot reach.
+pub fn inaccessible(dir: &Path, err: &str) -> String {
+    let owner = fs::metadata(dir)
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            if m.uid() == 0 {
+                " (owned by root: it was created with sudo)"
+            } else {
+                ""
+            }
+        })
+        .unwrap_or("");
+    format!(
+        "the store in {} cannot be accessed: {err}{owner}; run the same command with sudo",
+        dir.display()
+    )
+}
+
+/// Points at the store of the other privilege level when it exists.
+pub fn other_store_hint() -> String {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root && Path::new("/var/lib/headroom").exists() {
+        return "reviews saved with sudo are in /var/lib/headroom: use sudo".into();
+    }
+    if root {
+        if let Some(home) = sudo_user_home() {
+            let p = home.join(".local/state/headroom");
+            if p.join(DB_FILE).exists() {
+                return format!("reviews saved without sudo are in {}", p.display());
+            }
+        }
+    }
+    "reviews saved with sudo live in /var/lib/headroom; set HEADROOM_HOME to choose".into()
+}
+
+/// Home directory of the user who invoked sudo, from `SUDO_USER` and
+/// `/etc/passwd`.
+fn sudo_user_home() -> Option<PathBuf> {
+    let user = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 6 && f[0] == user && f[5].starts_with('/')).then(|| PathBuf::from(f[5]))
+    })
+}
+
 /// What `flush` will delete. Built by [`Store::flush_plan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlushPlan {
@@ -242,7 +309,13 @@ impl Store {
             .truncate(false)
             .mode(0o600)
             .open(&db)
-            .map_err(|e| format!("cannot create {}: {e}", db.display()))?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    inaccessible(&dir, &e.to_string())
+                } else {
+                    format!("cannot create {}: {e}", db.display())
+                }
+            })?;
         f.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("{}: {e}", db.display()))?;
         drop(f);
@@ -252,11 +325,16 @@ impl Store {
 
     /// Opens an existing store without creating it (read-only commands).
     pub fn existing(dir: PathBuf) -> Result<Store, String> {
-        if !dir.join(DB_FILE).is_file() {
-            return Err(format!(
-                "no reviews stored in {} (reviews saved with sudo live in /var/lib/headroom; set HEADROOM_HOME to choose)",
-                dir.display()
-            ));
+        match presence(&dir) {
+            Presence::Present => {}
+            Presence::Absent => {
+                return Err(format!(
+                    "no reviews stored in {} ({})",
+                    dir.display(),
+                    other_store_hint()
+                ));
+            }
+            Presence::Inaccessible(e) => return Err(inaccessible(&dir, &e)),
         }
         let st = Store { dir };
         st.conn()?;
@@ -1192,5 +1270,35 @@ mod tests {
                 .campaigns
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn presence_tells_absent_from_inaccessible() {
+        let fx = FixtureDir::new("store-presence");
+        let d = fx.dir().join("s");
+        assert_eq!(presence(&d), Presence::Absent);
+        Store::open(d.clone()).unwrap();
+        assert_eq!(presence(&d), Presence::Present);
+        std::fs::remove_file(d.join(DB_FILE)).unwrap();
+        std::fs::create_dir(d.join(DB_FILE)).unwrap();
+        assert!(matches!(presence(&d), Presence::Inaccessible(_)));
+        // A directory this user cannot traverse (as a root-created 0700
+        // store is for other users). Root bypasses permissions, so the
+        // check only means something when the tests run unprivileged.
+        let locked = fx.dir().join("locked");
+        Store::open(locked.clone()).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(matches!(presence(&locked), Presence::Inaccessible(_)));
+            let err = Store::existing(locked.clone()).err().unwrap();
+            assert!(
+                err.contains("cannot be accessed") && err.contains("sudo"),
+                "{err}"
+            );
+            let err = Store::open(locked.clone()).err().unwrap();
+            assert!(err.contains("cannot be accessed"), "{err}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

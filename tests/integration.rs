@@ -774,6 +774,10 @@ fn golden_log_growth_scenario() {
 
 /// Runs headroom with a pseudo-terminal as stdin and `input` typed into it.
 fn headroom_tty(home: &Path, args: &[&str], input: &[u8]) -> Output {
+    bin_tty(Path::new(env!("CARGO_BIN_EXE_headroom")), home, args, input)
+}
+
+fn bin_tty(bin: &Path, home: &Path, args: &[&str], input: &[u8]) -> Output {
     use std::io::Write;
     use std::os::fd::{FromRawFd, OwnedFd};
     let (mut master, mut slave) = (0, 0);
@@ -792,14 +796,14 @@ fn headroom_tty(home: &Path, args: &[&str], input: &[u8]) -> Output {
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     let mut w = std::fs::File::from(master);
     w.write_all(input).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_headroom"))
-        .args(args)
-        .env("HEADROOM_HOME", home)
-        .env("NO_COLOR", "1")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(std::process::Stdio::from(slave))
-        .output()
-        .expect("run headroom")
+    output_retrying(
+        Command::new(bin)
+            .args(args)
+            .env("HEADROOM_HOME", home)
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(std::process::Stdio::from(slave)),
+    )
 }
 
 fn review_count(home: &Path) -> usize {
@@ -905,4 +909,113 @@ fn flush_keeps_running_campaigns_unless_all() {
         .unwrap()
         .collect();
     assert!(leftovers.is_empty(), "campaign directories removed");
+}
+
+/// A copy of the binary in its own directory, so uninstall can remove it.
+fn installed_copy(tag: &str) -> (TempDir, PathBuf) {
+    let d = TempDir::new(tag);
+    let bin = d.0.join("bin/headroom");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_headroom"), &bin).unwrap();
+    (d, bin)
+}
+
+/// Runs `cmd`, retrying while the binary is "text file busy". A copy we
+/// just wrote can be briefly held open for writing by a child that another
+/// test thread forked and has not yet exec'd; that is a property of the
+/// test harness, not of headroom.
+fn output_retrying(cmd: &mut Command) -> Output {
+    for _ in 0..200 {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r.expect("run headroom copy"),
+        }
+    }
+    panic!("binary stayed busy for 2s");
+}
+
+fn run_bin(bin: &Path, home: &Path, args: &[&str]) -> Output {
+    output_retrying(
+        Command::new(bin)
+            .args(args)
+            .env("HEADROOM_HOME", home)
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_STATE_HOME"),
+    )
+}
+
+#[test]
+fn uninstall_removes_the_binary_and_only_headroom_files_on_purge() {
+    let (d, bin) = installed_copy("uninstall");
+    let home = d.0.join("store");
+    assert!(
+        run_bin(&bin, &home, &["--sysroot", FIXTURE, "inspect"])
+            .status
+            .success()
+    );
+    std::fs::create_dir_all(home.join("campaigns/20261224T000000Z-abcd")).unwrap();
+    std::fs::write(home.join("campaigns/20261224T000000Z-abcd/watch.log"), "x").unwrap();
+    std::fs::write(home.join("notes.txt"), "mine").unwrap();
+
+    // Without a terminal and without --yes: refused, nothing removed.
+    let o = run_bin(&bin, &home, &["uninstall", "--purge"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(bin.exists() && home.join("headroom.db").exists());
+
+    // "n" at the prompt: nothing removed.
+    let o = bin_tty(&bin, &home, &["uninstall", "--purge"], b"n\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("notes.txt"),
+        "foreign file listed"
+    );
+    assert!(bin.exists() && home.join("headroom.db").exists());
+
+    let o = bin_tty(&bin, &home, &["uninstall", "--purge"], b"y\n");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!bin.exists(), "binary removed");
+    assert!(!home.join("headroom.db").exists());
+    assert!(
+        !home.join("campaigns").exists(),
+        "campaign dirs removed once empty"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("notes.txt")).unwrap(),
+        "mine"
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("was kept because it holds other files"));
+}
+
+#[test]
+fn uninstall_without_purge_keeps_the_store_and_refuses_unwritable_dirs() {
+    let (d, bin) = installed_copy("uninstall-keep");
+    let home = d.0.join("store");
+    assert!(
+        run_bin(&bin, &home, &["--sysroot", FIXTURE, "inspect"])
+            .status
+            .success()
+    );
+
+    // A directory this user cannot write (a root install, for a normal user).
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = bin.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let o = run_bin(&bin, &home, &["uninstall", "--yes"]);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("sudo headroom uninstall"));
+        assert!(bin.exists());
+    }
+
+    let o = run_bin(&bin, &home, &["uninstall", "--yes"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!bin.exists());
+    assert!(
+        home.join("headroom.db").exists(),
+        "store kept without --purge"
+    );
 }

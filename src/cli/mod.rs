@@ -2,6 +2,7 @@
 
 pub mod render;
 pub mod style;
+pub mod uninstall;
 pub mod watch;
 
 use std::io::Write as _;
@@ -66,6 +67,18 @@ pub enum Command {
     Rules(RulesCmd),
     /// Delete stored reviews and finished campaigns (asks first).
     Flush(FlushArgs),
+    /// Remove this headroom binary, and with --purge its stored data.
+    Uninstall(UninstallArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct UninstallArgs {
+    /// Also remove the store this invocation uses (stops running campaigns).
+    #[arg(long)]
+    pub purge: bool,
+    /// Do not ask for confirmation (required when stdin is not a terminal).
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -237,7 +250,7 @@ pub enum RulesCmd {
     },
 }
 
-fn out(text: &str) -> Result<(), String> {
+pub(crate) fn out(text: &str) -> Result<(), String> {
     let mut so = std::io::stdout().lock();
     match so.write_all(text.as_bytes()).and_then(|_| so.flush()) {
         // A closed pipe (`| head`) is not an error worth reporting.
@@ -252,7 +265,7 @@ fn json<T: serde::Serialize>(v: &T) -> Result<(), String> {
     out(&s)
 }
 
-fn euid_root() -> bool {
+pub(crate) fn euid_root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
 }
@@ -347,6 +360,7 @@ pub fn run(cli: Cli) -> Result<u8, String> {
         }
         Command::Plan(a) => plan(a),
         Command::Flush(a) => flush(a),
+        Command::Uninstall(a) => uninstall::run(a),
         Command::Rules(RulesCmd::List { json: as_json }) => {
             if as_json {
                 let v: Vec<_> = registry::all().iter().map(|r| r.meta()).collect();
@@ -595,7 +609,7 @@ fn confirmed(answer: &str) -> bool {
 /// Asks on stderr and reads one line from stdin. `Ok(false)` on anything
 /// but yes, including end of input. Refuses without a terminal so that a
 /// deletion never depends on whatever happens to be piped in.
-fn ask(question: &str) -> Result<bool, String> {
+pub(crate) fn ask(question: &str) -> Result<bool, String> {
     // SAFETY: isatty only inspects the descriptor.
     if unsafe { libc::isatty(0) } != 1 {
         return Err(
@@ -612,12 +626,17 @@ fn ask(question: &str) -> Result<bool, String> {
 
 fn flush(a: FlushArgs) -> Result<u8, String> {
     let dir = store::default_dir(euid_root())?;
-    if !dir.join(store::DB_FILE).is_file() {
-        out(&format!(
-            "Nothing to delete: no store in {}.\n",
-            dir.display()
-        ))?;
-        return Ok(EXIT_OK);
+    match store::presence(&dir) {
+        store::Presence::Present => {}
+        store::Presence::Absent => {
+            out(&format!(
+                "Nothing to delete: no store in {} ({}).\n",
+                dir.display(),
+                store::other_store_hint()
+            ))?;
+            return Ok(EXIT_OK);
+        }
+        store::Presence::Inaccessible(e) => return Err(store::inaccessible(&dir, &e)),
     }
     let store = Store::existing(dir)?;
     let cutoff = match &a.older_than {
