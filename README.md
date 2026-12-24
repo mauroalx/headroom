@@ -84,6 +84,17 @@ tar -xzf headroom-$V-x86_64-linux-musl.tar.gz
 sudo install -m755 headroom-$V-x86_64-linux-musl/headroom /usr/local/bin/
 ```
 
+Without root, install it for your user instead (make sure `~/.local/bin`
+is on your `PATH`):
+
+```sh
+install -D -m755 headroom-$V-x86_64-linux-musl/headroom ~/.local/bin/headroom
+```
+
+Run these steps in a directory where programs may be executed: on hosts
+that mount `/tmp` with `noexec`, extracting there and running the binary
+in place fails with "Permission denied".
+
 To also check that the archive was built by this repository's release
 workflow from a tagged commit (needs the GitHub CLI):
 
@@ -171,6 +182,16 @@ Changes that affect users go through the [RFC process](docs/rfcs/README.md).
 
 Planned:
 
+- **Deeper workload checks.** Checks of each server's own settings
+  against the host's limits. PostgreSQL and MySQL/MariaDB are already
+  recognised; Apache httpd and PHP-FPM will be recognised first:
+  - PostgreSQL: `max_connections` against memory and open-file limits;
+  - MySQL and MariaDB: `max_connections` and buffer pool against memory;
+  - Apache httpd: `MaxRequestWorkers` against memory and the listen
+    backlog;
+  - PHP-FPM: `pm.max_children` against memory, and pool saturation.
+
+  Each one starts as an RFC; see [docs/extending.md](docs/extending.md).
 - **Validation on real cgroup v1 hosts** (RHEL/CentOS 7, Ubuntu 18.04 and
   20.04).
 - **External collectors.** A JSON protocol over stdin and stdout so
