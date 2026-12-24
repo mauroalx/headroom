@@ -281,6 +281,65 @@ pub fn list(store: &Store) -> Result<Vec<crate::store::Listed<CampaignState>>, S
     store.campaign_states(1000)
 }
 
+/// Flush policy: keep campaigns still marked running (alive, or stale and
+/// not yet concluded with `watch stop`) and campaigns whose state cannot be
+/// read, so nothing in an unknown state is deleted without `--all`.
+pub fn keep_on_flush(state: Option<&str>) -> bool {
+    match state.map(serde_json::from_str::<CampaignState>) {
+        Some(Ok(st)) => st.status == Status::Running,
+        _ => true,
+    }
+}
+
+/// IDs of campaigns marked running whose owner process is alive.
+pub fn running_campaigns(store: &Store) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for (id, st) in store.campaign_states::<CampaignState>(usize::MAX >> 1)? {
+        if let Ok(st) = st {
+            if st.status == Status::Running && owner_alive(&st) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Stops the given campaigns and waits until none of their processes is
+/// alive. Fails (so the caller deletes nothing) if any is still running.
+pub fn stop_all(store: &Store, ids: &[String]) -> Result<(), String> {
+    for id in ids {
+        match stop(store, Some(id)) {
+            Ok(_) => {}
+            // It may have finished on its own since it was listed, or ended
+            // with an error; either way its process is stopping.
+            Err(e) if e.starts_with("no campaign matches") || e.starts_with("campaign failed") => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not stop campaign {id}: {e}; nothing was deleted"
+                ));
+            }
+        }
+    }
+    for id in ids {
+        if let Ok(st) = store.campaign_state::<CampaignState>(id) {
+            // The process records its final state just before exiting.
+            for _ in 0..100 {
+                if !owner_alive(&st) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if owner_alive(&st) {
+                return Err(format!(
+                    "campaign {id} (pid {}) is still running; nothing was deleted",
+                    st.pid
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub enum StopResult {
     /// Signalled the live owner; it saved this review.
     Stopped(String),
