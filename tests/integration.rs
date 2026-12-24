@@ -1019,3 +1019,105 @@ fn uninstall_without_purge_keeps_the_store_and_refuses_unwritable_dirs() {
         "store kept without --purge"
     );
 }
+
+/// A /var/log filesystem filled by a log that logrotate "covers": the
+/// Debian rsyslog rule (weekly, no maxsize) with rotation stalled.
+#[test]
+fn golden_full_varlog_despite_logrotate_rule() {
+    let home = TempDir::new("varlog-home");
+    let fx = TempDir::new("varlog-fixture");
+    copy_tree(Path::new(FIXTURE), &fx.0);
+    let gib: u64 = 1 << 30;
+    for snap in ["t0", "t1"] {
+        let t = fx.0.join(snap);
+        let w = |rel: &str, body: &str| {
+            let p = t.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w(
+            "proc/self/mountinfo",
+            "22 1 252:1 / / rw,relatime - ext4 /dev/mapper/vg-root rw\n\
+             23 22 252:2 / /var/log rw,relatime - ext4 /dev/mapper/vg-varlog rw\n",
+        );
+        w(
+            ".headroom-fixture/statvfs.json",
+            r#"{"/": {"blocks": 1000000, "bfree": 900000, "bavail": 900000, "frsize": 4096, "files": 100000, "ffree": 90000},
+                "/var/log": {"blocks": 5242880, "bfree": 5, "bavail": 5, "frsize": 4096, "files": 2000, "ffree": 233}}"#,
+        );
+        w(
+            ".headroom-fixture/stat.json",
+            &format!(
+                r#"{{"/var/log/syslog": {{"size": {}, "ino": 21}}, "/var/log/daemon.log": {{"size": {}, "ino": 22}},
+                    "/var/log/lastlog": {{"size": 292000, "ino": 23}}}}"#,
+                10 * gib - 100,
+                10 * gib - 200
+            ),
+        );
+        w("var/log/syslog", "x");
+        w("var/log/daemon.log", "x");
+        w("var/log/lastlog", "x");
+        w(
+            "etc/logrotate.conf",
+            "weekly\nrotate 4\ninclude /etc/logrotate.d\n",
+        );
+        w(
+            "etc/logrotate.d/rsyslog",
+            "/var/log/syslog\n/var/log/daemon.log\n{\n\trotate 4\n\tmissingok\n\tpostrotate\n\t\t/usr/lib/rsyslog/rsyslog-rotate\n\tendscript\n}\n",
+        );
+        w(
+            "etc/systemd/system/timers.target.wants/logrotate.timer",
+            "[Timer]\nOnCalendar=daily\n",
+        );
+        w(
+            "var/lib/logrotate/status",
+            "logrotate state -- version 2\n\"/var/log/syslog\" 2026-11-1-0:0:0\n\"/var/log/daemon.log\" 2026-12-20-0:0:0\n",
+        );
+    }
+    let r = json_of(&headroom(
+        &home.0,
+        &[
+            "--sysroot",
+            fx.0.to_str().unwrap(),
+            "inspect",
+            "--no-save",
+            "--json",
+        ],
+    ));
+    let io4: Vec<&Value> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "IO-004" && f["scope"]["path"] == "/var/log")
+        .collect();
+    assert_eq!(io4.len(), 1, "{io4:#?}");
+    assert_eq!(io4[0]["outcome"], "confirmed_issue");
+    let ev = io4[0]["evidence"].to_string();
+    assert!(
+        ev.contains("largest log: /var/log/syslog") && ev.contains("rotated (see LOG-005)"),
+        "{ev}"
+    );
+    // Both logs are named as filling the full disk; syslog also stalled.
+    let syslog = has(
+        &r,
+        "LOG-005",
+        "confirmed_issue",
+        "/var/log/syslog: logrotate covers it, but holds",
+    );
+    let daemon = has(
+        &r,
+        "LOG-005",
+        "confirmed_issue",
+        "/var/log/daemon.log: logrotate covers it, but holds",
+    );
+    assert!(syslog && daemon, "{:?}", outcomes(&r, "LOG-005"));
+    let notes = r["findings"].to_string();
+    assert!(
+        notes.contains("last rotated") && notes.contains("weekly"),
+        "stalled rotation noted"
+    );
+    assert!(
+        !notes.contains("/var/log/lastlog"),
+        "lastlog is a database, not a log"
+    );
+}
