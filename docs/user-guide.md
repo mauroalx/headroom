@@ -252,8 +252,9 @@ the process died, so a crash or reboot does not lose the observation.
 ### Overhead
 
 Every review ends with headroom's own CPU time and memory, measured during
-the run. On a 20-thread laptop, a 3 s `inspect` used about 100 ms of CPU
-and under 10 MiB of memory. A `watch` costs one sampling pass per interval.
+the run. A 3 s `inspect` used about 100 ms of CPU and under 10 MiB of
+memory on a 20-thread laptop, and about 600 ms and 12 MiB at peak on a
+64-CPU server with Docker. A `watch` costs one sampling pass per interval.
 At the default 10 s interval that is well under 1% of one core. Each sample
 takes up to a few hundred KiB of storage, depending on the number of
 cgroups, interfaces and CPUs.

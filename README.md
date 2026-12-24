@@ -179,8 +179,9 @@ servers such as nginx run a master process and workers.
 | Virtualization | Bare metal and VM guests (KVM tested). Running inside a container is not supported. |
 | Privileges | Runs as any user; root gives full coverage, and `CAP_SYS_PTRACE` alone unlocks the process checks. |
 
-On a 20-thread laptop, a 3 s `inspect` uses about 100 ms of CPU and less
-than 10 MiB of memory.
+A 3 s `inspect` uses about 100 ms of CPU and under 10 MiB of memory on a
+20-thread laptop, and about 600 ms and 12 MiB at peak on a 64-CPU server
+with Docker.
 
 ## Roadmap
 

@@ -505,6 +505,13 @@ pub fn looks_rotated(name: &str) -> bool {
             return true;
         }
     }
+    // `name.N.log`, as tools that rotate their own logs name the copies
+    // (open-vm-tools, many Java and .NET loggers).
+    if let Some((_, tail)) = base.strip_suffix(".log").and_then(|b| b.rsplit_once('.')) {
+        if numeric_tail(tail) {
+            return true;
+        }
+    }
     if let Some((_, tail)) = base.rsplit_once('-') {
         let tail = tail.split('.').next().unwrap_or("");
         if tail.len() == 8 && numeric_tail(tail) {
@@ -527,6 +534,19 @@ pub fn is_rotated_sibling(name: &str, sibling: &str) -> bool {
             return rest.strip_suffix(".log").is_some_and(|ts| {
                 ts.len() >= 8 && ts.bytes().next().is_some_and(|b| b.is_ascii_digit())
             });
+        }
+    }
+    // `name.log` -> `name.N.log[.gz]`.
+    if let Some(stem) = name.strip_suffix(".log") {
+        if let Some(n) = sibling
+            .strip_prefix(stem)
+            .and_then(|r| r.strip_prefix('.'))
+            .map(|r| r.strip_suffix(".gz").unwrap_or(r))
+            .and_then(|r| r.strip_suffix(".log"))
+        {
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
         }
     }
     let Some(rest) = sibling.strip_prefix(name) else {
@@ -1565,5 +1585,22 @@ mod tests {
         assert!(!st.contains_key("/bad") && !st.contains_key("/bad2"));
         assert_eq!(crate::util::days_from_civil(1970, 1, 1), 0);
         assert_eq!(crate::util::days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[test]
+    fn numbered_log_copies_count_as_rotation() {
+        assert!(looks_rotated("vmware-vmsvc-root.1.log"));
+        assert!(looks_rotated("app.12.log.gz"));
+        assert!(!looks_rotated("vmware-vmsvc-root.log"));
+        assert!(!looks_rotated("v1.log"), "no dot before the number");
+        assert!(!looks_rotated("app.x.log"));
+        assert!(is_rotated_sibling(
+            "vmware-vmsvc-root.log",
+            "vmware-vmsvc-root.1.log"
+        ));
+        assert!(is_rotated_sibling("app.log", "app.3.log.gz"));
+        assert!(!is_rotated_sibling("app.log", "app..log"));
+        assert!(!is_rotated_sibling("app.log", "app.a.log"));
+        assert!(!is_rotated_sibling("app.log", "app-other.1.log"));
     }
 }

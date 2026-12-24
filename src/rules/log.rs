@@ -810,6 +810,9 @@ impl Rule for RotationLag {
         let now_s = ((ctx.observation.start_unix_ms + ctx.observation.duration_ms) / 1000) as i64;
         let window_ms = ctx.observation.duration_ms;
         let mut out = Vec::new();
+        // One finding per (rule file, filesystem): logs sharing a rule get
+        // the same fix, so the plan shows it once.
+        let mut groups: BTreeMap<(String, String), Vec<Hit>> = BTreeMap::new();
         for l in &covered {
             let Some(rule) = &l.logrotate else { continue };
             let u = l.mount.as_ref().and_then(|m| usage.get(m));
@@ -879,86 +882,20 @@ impl Rule for RotationLag {
             let Some(worst) = reasons.iter().map(|r| r.0).min_by_key(|o| outcome_rank(*o)) else {
                 continue;
             };
-            let scope = Scope::Mount {
-                path: l.mount.clone().unwrap_or_else(|| "/".into()),
-            };
-            let mut f = Finding::new(
-                id,
-                worst,
-                scope,
-                format!("{}: logrotate covers it, but {}", l.path, reasons[0].1),
-            )
-            .detail(
-                "A logrotate rule only rotates when logrotate runs and the rule's interval has passed. \
-                 Without size/maxsize, a log that grows fast fills the disk between two runs, and a \
-                 full disk can then stop rotation itself (compression needs space).",
-            )
-            .evidence("size", fmt_bytes(l.size), "stat")
-            .evidence(
-                "rule",
-                format!(
-                    "{} in {} ({}, {})",
-                    rule.pattern,
-                    rule.file,
-                    rule.period_s.map_or("no frequency".into(), period_word),
-                    rule.max_bytes.map_or("no size limit".into(), |b| format!("maxsize {}", fmt_bytes(b)))
-                ),
+            let key = (
                 rule.file.clone(),
+                l.mount.clone().unwrap_or_else(|| "/".into()),
             );
-            if let Some(last) = l.last_rotated {
-                f = f.evidence(
-                    "last rotation",
-                    crate::util::rfc3339_utc(last as u64 * 1000),
-                    "/var/lib/logrotate/status",
-                );
-            }
-            if let Some(u) = u {
-                f = f.evidence(
-                    "free space",
-                    fmt_bytes(u.avail_bytes()),
-                    format!("statvfs({})", l.mount.as_deref().unwrap_or("/")),
-                );
-            }
-            for (_, r) in reasons.iter().skip(1) {
-                f = f.note(format!("Also: {r}."));
-            }
-            if worst == Outcome::ProbableIssue {
-                f = f.note("Growth measured over a short window; `headroom watch --duration 1h` confirms it.");
-            }
-            let q = shell_quote(&l.path);
-            f = f.remediation(Remediation {
-                summary: format!("Make rotation keep up with {}", l.path),
-                why: "Rotation must run before the log outgrows the free space; a size limit rotates on size, not only on the calendar.".into(),
-                side_effects: vec![
-                    "[RISK] Rotating or truncating deletes old log data: check retention needs first.".into(),
-                    "maxsize is checked only when logrotate runs: run it at least hourly for a size limit to act within the hour.".into(),
-                ],
-                restart: None,
-                actions: vec![
-                    Action::AppSetting {
-                        description: format!(
-                            "Add `maxsize 500M` (sized to the free space) to the rule for {} in {}, then dry-run it: `sudo logrotate -d {}`.",
-                            rule.pattern, rule.file, shell_quote(&rule.file)
-                        ),
-                    },
-                    Action::AppSetting {
-                        description: "Run logrotate hourly: `sudo systemctl edit logrotate.timer` with `[Timer]` `OnCalendar=` and `OnCalendar=hourly`.".into(),
-                    },
-                    Action::AppSetting {
-                        description: format!(
-                            "Find what writes so much: `sudo tail -n 20000 {q} | cut -c17-80 | sort | uniq -c | sort -rn | head`. A noisy service is the root cause; rotation only contains it."
-                        ),
-                    },
-                    Action::AppSetting {
-                        description: format!(
-                            "To free space now: `sudo logrotate -f {}`; if the disk is too full for that, `sudo truncate -s 0 {q}` ([RISK] discards its content).",
-                            shell_quote(&rule.file)
-                        ),
-                    },
-                ],
-                verify: vec![format!("ls -l {q}; df -h {}", shell_quote(l.mount.as_deref().unwrap_or("/")))],
+            groups.entry(key).or_default().push(Hit {
+                log: l,
+                rule,
+                reasons,
+                worst,
             });
-            out.push(f);
+        }
+        for ((file, mount), mut hits) in groups {
+            hits.sort_by_key(|h| std::cmp::Reverse(h.log.size));
+            out.push(lag_finding(&file, &mount, &hits, usage.get(&mount), now_s));
         }
         if out.is_empty() {
             out.push(
@@ -980,6 +917,137 @@ impl Rule for RotationLag {
         }
         out
     }
+}
+
+struct Hit<'a> {
+    log: &'a TrackedLog,
+    rule: &'a crate::collectors::logs::LogrotateRule,
+    reasons: Vec<(Outcome, String)>,
+    worst: Outcome,
+}
+
+/// One LOG-005 finding for logs that share a logrotate file and filesystem.
+fn lag_finding(file: &str, mount: &str, hits: &[Hit], u: Option<&FsUsage>, now_s: i64) -> Finding {
+    let worst = hits
+        .iter()
+        .map(|h| h.worst)
+        .min_by_key(|o| outcome_rank(*o))
+        .unwrap_or(Outcome::StructuralRisk);
+    let first = &hits[0];
+    let paths: Vec<&str> = hits.iter().map(|h| h.log.path.as_str()).collect();
+    let title = if hits.len() == 1 {
+        format!(
+            "{}: logrotate covers it, but {}",
+            first.log.path, first.reasons[0].1
+        )
+    } else {
+        format!(
+            "{}: logrotate covers them, but {} {}",
+            paths.join(", "),
+            first.log.path.rsplit('/').next().unwrap_or(&first.log.path),
+            first.reasons[0].1
+        )
+    };
+    let mut f = Finding::new(
+        LAG.id,
+        worst,
+        Scope::Mount {
+            path: mount.to_string(),
+        },
+        title,
+    )
+    .detail(
+        "A logrotate rule only rotates when logrotate runs and the rule's interval has passed. \
+         Without size/maxsize, a log that grows fast fills the disk between two runs, and a \
+         full disk can then stop rotation itself (compression needs space).",
+    );
+    for h in hits {
+        let why: Vec<&str> = h.reasons.iter().map(|r| r.1.as_str()).collect();
+        f = f.evidence(
+            h.log.path.clone(),
+            format!("{}; {}", fmt_bytes(h.log.size), why.join("; ")),
+            "stat",
+        );
+        if let Some(last) = h.log.last_rotated {
+            let age = now_s.saturating_sub(last);
+            let mut v = crate::util::rfc3339_utc(last.max(0) as u64 * 1000);
+            // Since the last rotation the file started from empty, so its
+            // size over its age is the average write rate.
+            if age >= 3600 {
+                v.push_str(&format!(
+                    " (since then ~{}/day)",
+                    fmt_bytes((h.log.size as f64 / age as f64 * 86_400.0) as u64)
+                ));
+            }
+            f = f.evidence(
+                format!("last rotation of {}", h.log.path),
+                v,
+                "/var/lib/logrotate/status",
+            );
+        }
+    }
+    let rule = first.rule;
+    f = f.evidence(
+        "rule",
+        format!(
+            "{} ({}, {})",
+            file,
+            rule.period_s.map_or("no frequency".into(), period_word),
+            rule.max_bytes.map_or("no size limit".into(), |b| format!(
+                "maxsize {}",
+                fmt_bytes(b)
+            ))
+        ),
+        file.to_string(),
+    );
+    if let Some(u) = u {
+        f = f.evidence(
+            "free space",
+            fmt_bytes(u.avail_bytes()),
+            format!("statvfs({mount})"),
+        );
+    }
+    if worst == Outcome::ProbableIssue {
+        f = f.note(
+            "Growth measured over a short window; `headroom watch --duration 1h` confirms it.",
+        );
+    }
+    let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
+    let largest = shell_quote(&first.log.path);
+    f.remediation(Remediation {
+        summary: format!("Make rotation keep up in {file}"),
+        why: "Rotation must run before the logs outgrow the free space; a size limit rotates on size, not only on the calendar.".into(),
+        side_effects: vec![
+            "[RISK] Rotating or truncating deletes old log data: check retention needs first.".into(),
+            "maxsize is checked only when logrotate runs: run it at least hourly for a size limit to act within the hour.".into(),
+        ],
+        restart: None,
+        actions: vec![
+            Action::AppSetting {
+                description: format!(
+                    "Add `maxsize 500M` (sized to the free space) to the block for {} in {file}, then dry-run it: `sudo logrotate -d {}`.",
+                    paths.join(", "),
+                    shell_quote(file)
+                ),
+            },
+            Action::AppSetting {
+                description: "Run logrotate hourly: `sudo systemctl edit logrotate.timer` with `[Timer]` `OnCalendar=` and `OnCalendar=hourly`.".into(),
+            },
+            Action::AppSetting {
+                description: format!(
+                    "Find what writes so much: `sudo tail -n 20000 {largest} | cut -c17-80 | sort | uniq -c | sort -rn | head`. A noisy service is the root cause; rotation only contains it."
+                ),
+            },
+            Action::AppSetting {
+                description: format!(
+                    "To free space now: `sudo logrotate -f {}`; if the disk is too full for that, `sudo truncate -s 0 {}` ([RISK] discards their content).",
+                    shell_quote(file),
+                    quoted.join(" ")
+                ),
+            },
+        ],
+        verify: vec![format!("ls -l {}; df -h {}", quoted.join(" "), shell_quote(mount))],
+    })
 }
 
 /// Lower is worse.

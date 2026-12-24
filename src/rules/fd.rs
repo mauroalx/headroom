@@ -134,8 +134,20 @@ fn with_lineage(mut f: Finding, ctx: &Context, p: &ProcessInfo) -> Finding {
 fn raise_nofile(ctx: &Context, p: &ProcessInfo, open: Option<u64>) -> Remediation {
     let nr_open = ctx.inventory.sysctl_u64("fs.nr_open");
     let mut target = RECOMMENDED_NOFILE.max(open.unwrap_or(0).saturating_mul(4));
-    if let Some(n) = nr_open {
-        target = target.min(n);
+    // A "raise" must actually raise: never propose the current value.
+    let soft = soft_nofile(p).flatten();
+    if let Some(s) = soft.filter(|s| *s >= target) {
+        target = s.saturating_mul(2);
+    }
+    // The kernel's per-process ceiling caps any limit: stay under it when
+    // that still raises the limit, otherwise fs.nr_open must go up first.
+    let mut raise_ceiling = None;
+    if let Some(n) = nr_open.filter(|n| target > *n) {
+        if n > soft.unwrap_or(0) {
+            target = n;
+        } else {
+            raise_ceiling = Some(n);
+        }
     }
     let target_s = target.to_string();
     let mut r = Remediation {
@@ -152,6 +164,13 @@ fn raise_nofile(ctx: &Context, p: &ProcessInfo, open: Option<u64>) -> Remediatio
         actions: Vec::new(),
         verify: vec![format!("grep 'Max open files' /proc/{}/limits", p.pid)],
     };
+    if let Some(n) = raise_ceiling {
+        r.actions.push(Action::Sysctl {
+            key: "fs.nr_open".into(),
+            value: target_s.clone(),
+            current: Some(n.to_string()),
+        });
+    }
     if let Some(c) = &p.container_id {
         r.actions.push(Action::AppSetting {
             description: format!(
@@ -644,8 +663,8 @@ static FD_PAM: RuleMeta = RuleMeta {
                   by systemd never pass through PAM, so a nofile entry there does not raise a daemon's \
                   limit. Flags services whose effective limit is lower than what limits.conf suggests.",
     criteria: &[
-        "structural_risk: limits.conf sets nofile above the effective limit of a systemd-managed service",
-        "healthy: limits.conf has nofile entries but every service already runs at or above them",
+        "structural_risk: limits.conf sets nofile above the effective limit of a systemd-managed service, and that limit is below 65,536",
+        "healthy: every service runs at or above the limits.conf value, or with at least 65,536 (the mismatch is then noted, not flagged)",
         "not_applicable: no nofile entries in limits.conf or not a systemd host",
     ],
     sources: &[
@@ -699,7 +718,10 @@ impl Rule for FdPamIgnored {
             let Some(Some(soft)) = soft_nofile(p) else {
                 continue;
             };
-            if soft < wanted {
+            // The mismatch only matters when the limit the service really
+            // has is low; a generous limit that differs from limits.conf
+            // constrains nothing.
+            if soft < wanted && soft < RECOMMENDED_NOFILE {
                 let mut f = Finding::new(
                     id,
                     Outcome::StructuralRisk,
@@ -1250,5 +1272,104 @@ mod tests {
                 name: "db.service".into()
             }
         );
+    }
+
+    #[test]
+    fn raise_never_proposes_the_current_limit() {
+        let c = |open| FdState::Counted {
+            open,
+            listener_inodes: vec![],
+        };
+        // FD-001: 950k open of a 1M limit, fs.nr_open = 1M: the limit can
+        // only go up by raising the kernel ceiling first.
+        let mut k = Kit::new();
+        k.listener_proc(
+            100,
+            "app",
+            Some("app.service"),
+            80,
+            c(950_000),
+            Some(1_048_576),
+        );
+        k.sysctl("fs.nr_open", "1048576");
+        let f = k.run(&FdUsage);
+        let r = f.iter().find_map(|f| f.remediation.as_ref()).unwrap();
+        assert!(
+            r.actions.iter().any(|a| matches!(a, Action::Sysctl { key, value, .. } if key == "fs.nr_open" && value == "3800000")),
+            "{:?}", r.actions
+        );
+        assert!(r.actions.iter().any(|a| matches!(a, Action::SystemdOverride { directives, .. } if directives[0].1 == "3800000")));
+    }
+
+    #[test]
+    fn pam_mismatch_is_only_a_risk_when_the_real_limit_is_low() {
+        let c = || FdState::Counted {
+            open: 4,
+            listener_inodes: vec![],
+        };
+        for (soft, risky) in [(65_535, true), (65_536, false), (1024, true)] {
+            let mut k = Kit::new();
+            k.listener_proc(100, "python", Some("ui.service"), 80, c(), Some(soft));
+            k.pam("*", "soft", "1048576");
+            let f = k.run(&FdPamIgnored);
+            assert_eq!(
+                f[0].outcome == Outcome::StructuralRisk,
+                risky,
+                "soft {soft}: {f:#?}"
+            );
+            if risky {
+                let r = f[0].remediation.as_ref().unwrap();
+                assert!(
+                    matches!(&r.actions[0], Action::SystemdOverride { directives, .. } if directives[0].1.parse::<u64>().unwrap() > soft)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raise_nofile_target_always_exceeds_the_current_limit() {
+        use crate::engine::registry::Context;
+        let c = FdState::Counted {
+            open: 10,
+            listener_inodes: vec![],
+        };
+        for (soft, nr_open, want_target, want_ceiling) in [
+            (1024u64, None, 65_536u64, false),
+            (100_000, None, 200_000, false),
+            (100_000, Some(150_000u64), 150_000, false),
+            (100_000, Some(100_000), 200_000, true),
+        ] {
+            let mut k = Kit::new();
+            k.listener_proc(100, "app", Some("app.service"), 80, c.clone(), Some(soft));
+            if let Some(n) = nr_open {
+                k.sysctl("fs.nr_open", &n.to_string());
+            }
+            let w = Vec::new();
+            let ctx = Context {
+                host: &k.host,
+                privileges: &k.privileges,
+                inventory: &k.inv,
+                observation: &k.obs,
+                workloads: &w,
+                focus: &k.focus,
+            };
+            let p = k.inv.process_table().unwrap().get(100).unwrap();
+            let r = raise_nofile(&ctx, p, None);
+            let target = r.actions.iter().find_map(|a| match a {
+                Action::SystemdOverride { directives, .. } => directives[0].1.parse::<u64>().ok(),
+                _ => None,
+            });
+            assert_eq!(
+                target,
+                Some(want_target),
+                "soft {soft}, nr_open {nr_open:?}"
+            );
+            assert!(target.unwrap() > soft);
+            let ceiling = r
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Sysctl { key, .. } if key == "fs.nr_open"));
+            assert_eq!(ceiling, want_ceiling, "soft {soft}, nr_open {nr_open:?}");
+        }
     }
 }
