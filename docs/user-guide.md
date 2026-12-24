@@ -525,7 +525,7 @@ The catalogue is built into the binary and works offline.
 | `CPU` | cgroup quota throttling, CPU pressure (PSI), host saturation, frequency governor |
 | `MEM` | memory pressure, swap and reclaim, OOM kills and cgroup limit hits, the sum of memory limits against RAM, fork snapshots against overcommit (Redis), transparent huge pages for databases, `vm.max_map_count` |
 | `IO` | I/O pressure and device saturation, scheduler against device type, `atime` on data volumes, space and inodes, time until a filesystem is full |
-| `LOG` | logs that grow with nothing rotating them, logrotate that never runs, journal limits, deleted files still being written |
+| `LOG` | logs that grow with nothing rotating them, logrotate that never runs, journal limits, deleted files still being written, rotation that does not keep up |
 | `VIRT` | steal time, clocksource, limits only the hypervisor or provider can see |
 | `CONTAINER` | engine visibility, per-container limits and OOM kills |
 
@@ -566,6 +566,20 @@ Plans for logs suggest a logrotate rule, a container log limit (applies
 when the container is recreated) or `pm2-logrotate`. Every log step is
 marked `[RISK]`, because rotation deletes old data: check retention needs,
 and dry-run with `logrotate -d` first.
+
+A logrotate rule is not proof that a log is under control. `LOG-005`
+checks logs that logrotate covers:
+
+- the log holds at least 10% of a filesystem that is already full;
+- logrotate's state file shows no rotation for more than twice the rule's
+  interval plus a day;
+- the growth measured during the window, over one rotation interval,
+  would not fit in the free space, and the rule has no `size`/`maxsize`.
+
+Debian's default `rsyslog` rule, for example, rotates `syslog` weekly
+without a size limit: a service that floods syslog can fill `/var/log`
+between two rotations. When a filesystem is nearly full, `IO-004` also
+names its largest log files.
 
 `IO-005` reports any filesystem that fills within 24 hours, whatever the
 cause.

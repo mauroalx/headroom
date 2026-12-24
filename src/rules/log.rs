@@ -14,7 +14,13 @@ use crate::model::{Action, Finding, Outcome, Remediation, Scope};
 use crate::rules::needs_window;
 use crate::util::{fmt_bytes, fmt_duration_ms, shell_quote};
 
-pub static RULES: &[&dyn Rule] = &[&Unrotated, &LogrotateIdle, &JournalLimit, &DeletedOpen];
+pub static RULES: &[&dyn Rule] = &[
+    &Unrotated,
+    &LogrotateIdle,
+    &JournalLimit,
+    &DeletedOpen,
+    &RotationLag,
+];
 
 /// Time to full below which unrotated growth is a confirmed issue.
 pub const CONFIRM_HORIZON_S: f64 = 7.0 * 86_400.0;
@@ -734,6 +740,258 @@ impl Rule for DeletedOpen {
     }
 }
 
+struct RotationLag;
+
+/// Share of a full filesystem's used space one rotated log must hold to be
+/// named as the cause.
+const CULPRIT_SHARE: f64 = 0.10;
+
+static LAG: RuleMeta = RuleMeta {
+    id: "LOG-005",
+    domain: Domain::Log,
+    title: "Rotation that does not keep up",
+    description: "A logrotate rule only helps if rotation keeps pace with the log. Checks logs that \
+                  logrotate covers: whether they fill a full filesystem anyway, whether rotation has \
+                  stalled (logrotate's state file), and whether one rotation interval of growth fits \
+                  in the free space.",
+    criteria: &[
+        "confirmed_issue: the filesystem is full (IO-004 confirmed level) and a covered log holds >= 10% of its used space",
+        "confirmed_issue: one rotation interval of the growth measured over >= 10 min exceeds the free space and the rule has no size/maxsize",
+        "probable_issue: the same over a shorter window",
+        "structural_risk: the last rotation recorded is older than twice the rule's interval plus a day",
+        "healthy: covered logs fit within their rotation",
+        "not_applicable: no log is covered by a logrotate rule",
+    ],
+    sources: &[
+        "/etc/logrotate.conf and included files (frequency, size, maxsize)",
+        "/var/lib/logrotate/status (last rotation per file)",
+        "log file sizes, sampled every interval",
+        "statvfs(2)",
+    ],
+    privileges: Some("root, to read logs and logrotate state that are not world-readable"),
+    needs_window: false,
+    references: &["logrotate(8)"],
+};
+
+fn period_word(s: u64) -> String {
+    match s {
+        3600 => "hourly".into(),
+        86_400 => "daily".into(),
+        604_800 => "weekly".into(),
+        2_678_400 => "monthly".into(),
+        31_622_400 => "yearly".into(),
+        _ => format!("every {}", fmt_duration_ms(s.saturating_mul(1000))),
+    }
+}
+
+impl Rule for RotationLag {
+    fn meta(&self) -> &'static RuleMeta {
+        &LAG
+    }
+
+    fn evaluate(&self, ctx: &Context) -> Vec<Finding> {
+        let id = LAG.id;
+        let covered: Vec<&TrackedLog> = ctx
+            .inventory
+            .logs
+            .tracked
+            .iter()
+            .filter(|l| l.logrotate.is_some() && !matches!(l.source, LogSource::Deleted { .. }))
+            .collect();
+        if covered.is_empty() {
+            return vec![Finding::new(
+                id,
+                Outcome::NotApplicable,
+                Scope::Host,
+                "No log is covered by a logrotate rule",
+            )];
+        }
+        let usage = usage_by_mount(ctx);
+        let now_s = ((ctx.observation.start_unix_ms + ctx.observation.duration_ms) / 1000) as i64;
+        let window_ms = ctx.observation.duration_ms;
+        let mut out = Vec::new();
+        for l in &covered {
+            let Some(rule) = &l.logrotate else { continue };
+            let u = l.mount.as_ref().and_then(|m| usage.get(m));
+            let mut reasons: Vec<(Outcome, String)> = Vec::new();
+            if let Some(u) = u {
+                let size_b = u.blocks.saturating_mul(u.frsize);
+                let used = u.blocks.saturating_sub(u.bfree).saturating_mul(u.frsize);
+                let pct = if size_b == 0 {
+                    0.0
+                } else {
+                    100.0 * used as f64 / (used + u.avail_bytes()) as f64
+                };
+                let full = crate::rules::io::capacity_outcome(pct, 0.0, u.avail_bytes())
+                    == Outcome::ConfirmedIssue;
+                if full && used > 0 && l.size as f64 >= CULPRIT_SHARE * used as f64 {
+                    reasons.push((
+                        Outcome::ConfirmedIssue,
+                        format!(
+                            "holds {} ({:.0}% of the used space) on a full filesystem",
+                            fmt_bytes(l.size),
+                            100.0 * l.size as f64 / used as f64
+                        ),
+                    ));
+                }
+                if let (Some(p), None, true) = (rule.period_s, rule.max_bytes, ctx.windowed()) {
+                    if let Some(g) = growth(ctx, l).filter(|g| !g.rotated && g.bytes > 0) {
+                        let per_period =
+                            g.bytes as f64 / (window_ms.max(1) as f64 / 1000.0) * p as f64;
+                        if per_period >= u.avail_bytes() as f64 {
+                            let o = if window_ms >= CONFIRM_WINDOW_MS {
+                                Outcome::ConfirmedIssue
+                            } else {
+                                Outcome::ProbableIssue
+                            };
+                            reasons.push((
+                                o,
+                                format!(
+                                    "grows ~{} per {} rotation interval, more than the {} free",
+                                    fmt_bytes(per_period as u64),
+                                    period_word(p),
+                                    fmt_bytes(u.avail_bytes())
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            // logrotate skips a scheduled rotation for `size` rules (size
+            // only), files under `minsize`, and empty files with
+            // `notifempty`: an old rotation date is expected for those.
+            let schedule_applies = !rule.size_only
+                && rule.min_bytes.is_none_or(|m| l.size >= m)
+                && !(rule.notifempty && l.size == 0);
+            if let (Some(p), Some(last), true) = (rule.period_s, l.last_rotated, schedule_applies) {
+                let age = now_s.saturating_sub(last);
+                if age > 2 * p as i64 + 86_400 {
+                    reasons.push((
+                        Outcome::StructuralRisk,
+                        format!(
+                            "last rotated {} ago although the rule is {}",
+                            days(age as f64),
+                            period_word(p)
+                        ),
+                    ));
+                }
+            }
+            let Some(worst) = reasons.iter().map(|r| r.0).min_by_key(|o| outcome_rank(*o)) else {
+                continue;
+            };
+            let scope = Scope::Mount {
+                path: l.mount.clone().unwrap_or_else(|| "/".into()),
+            };
+            let mut f = Finding::new(
+                id,
+                worst,
+                scope,
+                format!("{}: logrotate covers it, but {}", l.path, reasons[0].1),
+            )
+            .detail(
+                "A logrotate rule only rotates when logrotate runs and the rule's interval has passed. \
+                 Without size/maxsize, a log that grows fast fills the disk between two runs, and a \
+                 full disk can then stop rotation itself (compression needs space).",
+            )
+            .evidence("size", fmt_bytes(l.size), "stat")
+            .evidence(
+                "rule",
+                format!(
+                    "{} in {} ({}, {})",
+                    rule.pattern,
+                    rule.file,
+                    rule.period_s.map_or("no frequency".into(), period_word),
+                    rule.max_bytes.map_or("no size limit".into(), |b| format!("maxsize {}", fmt_bytes(b)))
+                ),
+                rule.file.clone(),
+            );
+            if let Some(last) = l.last_rotated {
+                f = f.evidence(
+                    "last rotation",
+                    crate::util::rfc3339_utc(last as u64 * 1000),
+                    "/var/lib/logrotate/status",
+                );
+            }
+            if let Some(u) = u {
+                f = f.evidence(
+                    "free space",
+                    fmt_bytes(u.avail_bytes()),
+                    format!("statvfs({})", l.mount.as_deref().unwrap_or("/")),
+                );
+            }
+            for (_, r) in reasons.iter().skip(1) {
+                f = f.note(format!("Also: {r}."));
+            }
+            if worst == Outcome::ProbableIssue {
+                f = f.note("Growth measured over a short window; `headroom watch --duration 1h` confirms it.");
+            }
+            let q = shell_quote(&l.path);
+            f = f.remediation(Remediation {
+                summary: format!("Make rotation keep up with {}", l.path),
+                why: "Rotation must run before the log outgrows the free space; a size limit rotates on size, not only on the calendar.".into(),
+                side_effects: vec![
+                    "[RISK] Rotating or truncating deletes old log data: check retention needs first.".into(),
+                    "maxsize is checked only when logrotate runs: run it at least hourly for a size limit to act within the hour.".into(),
+                ],
+                restart: None,
+                actions: vec![
+                    Action::AppSetting {
+                        description: format!(
+                            "Add `maxsize 500M` (sized to the free space) to the rule for {} in {}, then dry-run it: `sudo logrotate -d {}`.",
+                            rule.pattern, rule.file, shell_quote(&rule.file)
+                        ),
+                    },
+                    Action::AppSetting {
+                        description: "Run logrotate hourly: `sudo systemctl edit logrotate.timer` with `[Timer]` `OnCalendar=` and `OnCalendar=hourly`.".into(),
+                    },
+                    Action::AppSetting {
+                        description: format!(
+                            "Find what writes so much: `sudo tail -n 20000 {q} | cut -c17-80 | sort | uniq -c | sort -rn | head`. A noisy service is the root cause; rotation only contains it."
+                        ),
+                    },
+                    Action::AppSetting {
+                        description: format!(
+                            "To free space now: `sudo logrotate -f {}`; if the disk is too full for that, `sudo truncate -s 0 {q}` ([RISK] discards its content).",
+                            shell_quote(&rule.file)
+                        ),
+                    },
+                ],
+                verify: vec![format!("ls -l {q}; df -h {}", shell_quote(l.mount.as_deref().unwrap_or("/")))],
+            });
+            out.push(f);
+        }
+        if out.is_empty() {
+            out.push(
+                Finding::new(
+                    id,
+                    Outcome::Healthy,
+                    Scope::Host,
+                    format!(
+                        "{} log(s) covered by logrotate keep up with their rotation",
+                        covered.len()
+                    ),
+                )
+                .evidence(
+                    "logs checked",
+                    covered.len().to_string(),
+                    "logrotate rules",
+                ),
+            );
+        }
+        out
+    }
+}
+
+/// Lower is worse.
+fn outcome_rank(o: Outcome) -> u8 {
+    match o {
+        Outcome::ConfirmedIssue => 0,
+        Outcome::ProbableIssue => 1,
+        Outcome::StructuralRisk => 2,
+        _ => 3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +1009,8 @@ mod tests {
             rotation: rotation.iter().map(|s| s.to_string()).collect(),
             mount: Some("/".into()),
             unbounded_container: false,
+            logrotate: None,
+            last_rotated: None,
         }
     }
 
@@ -935,5 +1195,195 @@ mod tests {
         assert_eq!(days(2.0 * year - 1.0), "about 730 days");
         assert_eq!(days(2.0 * year), "about 2 years");
         assert_eq!(days(15_596.0 * day), "about 43 years");
+    }
+
+    fn covered(
+        path: &str,
+        period: Option<u64>,
+        max: Option<u64>,
+        size: u64,
+        last: Option<i64>,
+    ) -> TrackedLog {
+        let mut l = log(path, LogSource::VarLog, &["logrotate rule"]);
+        l.size = size;
+        l.mount = Some("/var/log".into());
+        l.logrotate = Some(crate::collectors::logs::LogrotateRule {
+            pattern: path.into(),
+            file: "/etc/logrotate.d/rsyslog".into(),
+            period_s: period,
+            max_bytes: max,
+            ..Default::default()
+        });
+        l.last_rotated = last;
+        l
+    }
+
+    fn fs(k: &mut Kit, total: u64, avail: u64) {
+        k.inv.mounts = Ok(vec![crate::collectors::block::Mount {
+            mount_point: "/var/log".into(),
+            source: "/dev/mapper/vg-varlog".into(),
+            fstype: "ext4".into(),
+            options: vec![],
+            usage: Ok(FsUsage {
+                blocks: total,
+                bfree: avail,
+                bavail: avail,
+                frsize: 1,
+                files: 0,
+                ffree: 0,
+            }),
+        }]);
+    }
+
+    #[test]
+    fn lag_names_a_rotated_log_that_fills_a_full_filesystem() {
+        let gib = 1u64 << 30;
+        let mut k = Kit::new();
+        fs(&mut k, 20 * gib, 20 * 1024);
+        // 10% of used space exactly is enough; just below is not.
+        let used = 20 * gib - 20 * 1024;
+        k.inv.logs.tracked = vec![covered(
+            "/var/log/syslog",
+            Some(604_800),
+            None,
+            used / 10,
+            None,
+        )];
+        let f = k.run(&RotationLag);
+        assert_eq!(f[0].outcome, Outcome::ConfirmedIssue, "{f:#?}");
+        assert!(
+            f[0].title.contains("logrotate covers it, but holds"),
+            "{}",
+            f[0].title
+        );
+        k.inv.logs.tracked = vec![covered(
+            "/var/log/syslog",
+            Some(604_800),
+            None,
+            used / 10 - 1,
+            None,
+        )];
+        assert_eq!(k.run(&RotationLag)[0].outcome, Outcome::Healthy);
+        // Not full: a big rotated log is not a problem by itself.
+        fs(&mut k, 20 * gib, 10 * gib);
+        k.inv.logs.tracked = vec![covered(
+            "/var/log/syslog",
+            Some(604_800),
+            None,
+            9 * gib,
+            None,
+        )];
+        assert_eq!(k.run(&RotationLag)[0].outcome, Outcome::Healthy);
+    }
+
+    #[test]
+    fn lag_detects_stalled_rotation_from_the_state_file() {
+        let mut k = Kit::new();
+        fs(&mut k, 100 << 30, 50 << 30);
+        let day = 86_400i64;
+        k.samples(&[(1_000_000, &[], &[])]);
+        let now = 1_000_000i64;
+        let limit = 2 * day + day; // daily rule: 2 intervals + 1 day
+        k.inv.logs.tracked = vec![covered(
+            "/var/log/syslog",
+            Some(86_400),
+            None,
+            1 << 20,
+            Some(now - limit),
+        )];
+        assert_eq!(
+            k.run(&RotationLag)[0].outcome,
+            Outcome::Healthy,
+            "exactly at the limit"
+        );
+        k.inv.logs.tracked[0].last_rotated = Some(now - limit - 1);
+        let f = k.run(&RotationLag);
+        assert_eq!(f[0].outcome, Outcome::StructuralRisk);
+        assert!(
+            f[0].title.contains("last rotated") && f[0].title.contains("daily"),
+            "{}",
+            f[0].title
+        );
+        // minsize: a file below it is not rotated on schedule (Debian's wtmp).
+        let set = |k: &mut Kit, f: &dyn Fn(&mut crate::collectors::logs::LogrotateRule)| {
+            f(k.inv.logs.tracked[0].logrotate.as_mut().unwrap())
+        };
+        set(&mut k, &|r| r.min_bytes = Some((1 << 20) + 1));
+        assert_eq!(
+            k.run(&RotationLag)[0].outcome,
+            Outcome::Healthy,
+            "size 1 MiB < minsize"
+        );
+        set(&mut k, &|r| r.min_bytes = Some(1 << 20));
+        assert_eq!(
+            k.run(&RotationLag)[0].outcome,
+            Outcome::StructuralRisk,
+            "size == minsize rotates"
+        );
+        set(&mut k, &|r| {
+            r.min_bytes = None;
+            r.size_only = true;
+        });
+        assert_eq!(
+            k.run(&RotationLag)[0].outcome,
+            Outcome::Healthy,
+            "size-only rule ignores the calendar"
+        );
+        set(&mut k, &|r| {
+            r.size_only = false;
+            r.notifempty = true;
+        });
+        k.inv.logs.tracked[0].size = 0;
+        assert_eq!(
+            k.run(&RotationLag)[0].outcome,
+            Outcome::Healthy,
+            "empty with notifempty"
+        );
+        k.inv.logs.tracked[0].size = 1 << 20;
+        // No frequency known: no staleness claim.
+        k.inv.logs.tracked = vec![covered("/var/log/syslog", None, None, 1 << 20, Some(0))];
+        assert_eq!(k.run(&RotationLag)[0].outcome, Outcome::Healthy);
+    }
+
+    #[test]
+    fn lag_compares_one_interval_of_growth_with_free_space() {
+        let mut k = Kit::new();
+        let key = log_key("/var/log/syslog", "size");
+        let run = |k: &mut Kit, secs: u64, grown: f64, avail: u64, max: Option<u64>| {
+            fs(k, 100 << 30, avail);
+            k.inv.logs.tracked = vec![covered("/var/log/syslog", Some(86_400), max, 1 << 20, None)];
+            k.samples(&[
+                (0, &[], &[(key.as_str(), 0.0)]),
+                (secs, &[], &[(key.as_str(), grown)]),
+            ]);
+            k.run(&RotationLag)[0].outcome
+        };
+        // 1 byte/s for a day = 86_400 bytes per interval.
+        assert_eq!(
+            run(&mut k, 600, 600.0, 86_400, None),
+            Outcome::ConfirmedIssue,
+            "exactly the free space"
+        );
+        assert_eq!(
+            run(&mut k, 600, 600.0, 86_401, None),
+            Outcome::Healthy,
+            "one byte more free"
+        );
+        assert_eq!(
+            run(&mut k, 599, 599.0, 86_400, None),
+            Outcome::ProbableIssue,
+            "short window"
+        );
+        assert_eq!(
+            run(&mut k, 600, 600.0, 86_400, Some(100 << 20)),
+            Outcome::Healthy,
+            "maxsize rotates on size"
+        );
+    }
+
+    #[test]
+    fn lag_not_applicable_without_covered_logs() {
+        let mut k = kit(&[]);
+        assert_eq!(k.run(&RotationLag)[0].outcome, Outcome::NotApplicable);
     }
 }

@@ -157,7 +157,7 @@ reading the output, privileges, plans, JSON output and troubleshooting.
 | CPU | `CPU-001` cgroup quota throttling · `CPU-002` CPU pressure · `CPU-003` host saturation · `CPU-004` frequency governor |
 | Memory | `MEM-001` pressure, swap and reclaim stalls · `MEM-002` OOM kills and cgroup limit hits · `MEM-003` memory limits against RAM · `MEM-004` fork snapshots against overcommit (Redis) · `MEM-005` transparent huge pages for databases · `MEM-006` `vm.max_map_count` |
 | Block I/O | `IO-001` I/O pressure and device saturation · `IO-002` scheduler against device type · `IO-003` `atime` on data volumes · `IO-004` space and inodes · `IO-005` time until a filesystem is full |
-| Logs | `LOG-001` logs that grow with nothing rotating them (container json-file logs, PM2, `/var/log`, files held open by services), graded by time until the disk is full · `LOG-002` logrotate configured but never scheduled · `LOG-003` journal limits against free space · `LOG-004` deleted files still being written |
+| Logs | `LOG-001` logs that grow with nothing rotating them (container json-file logs, PM2, `/var/log`, files held open by services), graded by time until the disk is full · `LOG-002` logrotate configured but never scheduled · `LOG-003` journal limits against free space · `LOG-004` deleted files still being written · `LOG-005` logs that logrotate covers but that still outgrow the disk (stalled rotation, no size limit, a full filesystem) |
 | Virtualization | `VIRT-001` steal time · `VIRT-002` clocksource · `VIRT-003` limits only the hypervisor or provider can see |
 | Containers | `CONTAINER-001` engine visibility · `CONTAINER-002` per-container limits and OOM kills |
 

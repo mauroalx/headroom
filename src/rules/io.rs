@@ -432,6 +432,27 @@ impl Rule for Capacity {
                 } else {
                     "When full, writes fail with ENOSPC: databases stop accepting writes and logs are lost."
                 });
+                // Name the largest known logs on this filesystem: they are
+                // the usual cause and the first thing to check.
+                let mut logs: Vec<_> = ctx
+                    .inventory
+                    .logs
+                    .tracked
+                    .iter()
+                    .filter(|l| l.mount.as_deref() == Some(m.mount_point.as_str()) && l.size > 0)
+                    .collect();
+                logs.sort_by_key(|l| std::cmp::Reverse(l.size));
+                for l in logs.iter().take(3) {
+                    f = f.evidence(
+                        format!("largest log: {}", l.path),
+                        fmt_bytes(l.size),
+                        if l.rotation.is_empty() {
+                            "no rotation found (LOG-001)"
+                        } else {
+                            "rotated (see LOG-005)"
+                        },
+                    );
+                }
             }
             out.push(f);
         }
@@ -452,7 +473,7 @@ const GIB: u64 = 1 << 30;
 /// Space thresholds combine the used share with the absolute space left:
 /// 86% of a 500 GiB volume still leaves weeks of headroom, while 82% of a
 /// 20 GiB volume does not.
-fn capacity_outcome(space_pct: f64, inode_pct: f64, avail_bytes: u64) -> Outcome {
+pub(crate) fn capacity_outcome(space_pct: f64, inode_pct: f64, avail_bytes: u64) -> Outcome {
     if space_pct >= 98.0 || inode_pct >= 98.0 || (space_pct >= 90.0 && avail_bytes < GIB) {
         Outcome::ConfirmedIssue
     } else if space_pct >= 90.0 || inode_pct >= 90.0 || (space_pct >= 80.0 && avail_bytes < 5 * GIB)

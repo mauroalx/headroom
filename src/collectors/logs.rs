@@ -77,6 +77,10 @@ pub struct TrackedLog {
     /// The container log's driver is unbounded (`json-file` without
     /// `max-size`).
     pub unbounded_container: bool,
+    /// The logrotate rule covering this file, if any (scheduled or not).
+    pub logrotate: Option<LogrotateRule>,
+    /// Last rotation recorded in logrotate's state file.
+    pub last_rotated: Option<i64>,
 }
 
 /// A deleted regular file some process still holds open.
@@ -95,11 +99,151 @@ pub struct DeletedFile {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Logrotate {
-    /// `(pattern, file that declares it)`.
-    pub rules: Vec<(String, String)>,
+    pub rules: Vec<LogrotateRule>,
     /// How logrotate is scheduled, if it is.
     pub scheduled: Option<String>,
+    /// Last rotation per path, Unix seconds, from logrotate's state file.
+    pub last_rotated: BTreeMap<String, i64>,
 }
+
+/// One pattern of a logrotate block and the limits that apply to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogrotateRule {
+    pub pattern: String,
+    /// File that declares it.
+    pub file: String,
+    /// Rotation interval in seconds (`hourly` ... `yearly`), from the block
+    /// or the global defaults; `None` when neither sets one.
+    pub period_s: Option<u64>,
+    /// `size`/`maxsize` in bytes: rotation also happens past this size.
+    pub max_bytes: Option<u64>,
+    /// `minsize` in bytes: a smaller file is not rotated on schedule.
+    pub min_bytes: Option<u64>,
+    /// `size` (not `maxsize`): rotation depends on size only, the
+    /// calendar interval is ignored.
+    pub size_only: bool,
+    /// `notifempty`: an empty file is not rotated.
+    pub notifempty: bool,
+}
+
+/// Rotation settings parsed from a logrotate block (or the global scope).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Directives {
+    pub period_s: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub min_bytes: Option<u64>,
+    pub size_only: Option<bool>,
+    pub notifempty: Option<bool>,
+}
+
+impl Directives {
+    /// Applies one directive line; returns whether it was one of ours.
+    fn apply(&mut self, line: &str) -> bool {
+        const HOUR: u64 = 3600;
+        let mut it = line
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .filter(|s| !s.is_empty());
+        let Some(word) = it.next() else { return false };
+        let period = match word {
+            "hourly" => Some(HOUR),
+            "daily" => Some(24 * HOUR),
+            "weekly" => Some(7 * 24 * HOUR),
+            "monthly" => Some(31 * 24 * HOUR),
+            "yearly" => Some(366 * 24 * HOUR),
+            _ => None,
+        };
+        if period.is_some() {
+            self.period_s = period;
+            return true;
+        }
+        match word {
+            "size" | "maxsize" => {
+                if let Some(b) = it.next().and_then(logrotate_size) {
+                    self.max_bytes = Some(b);
+                    self.size_only = Some(word == "size");
+                }
+                true
+            }
+            "minsize" => {
+                self.min_bytes = it.next().and_then(logrotate_size);
+                true
+            }
+            "notifempty" | "ifempty" => {
+                self.notifempty = Some(word == "notifempty");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Block settings over global defaults.
+    fn over(self, base: Directives) -> Directives {
+        Directives {
+            period_s: self.period_s.or(base.period_s),
+            max_bytes: self.max_bytes.or(base.max_bytes),
+            min_bytes: self.min_bytes.or(base.min_bytes),
+            size_only: self.size_only.or(base.size_only),
+            notifempty: self.notifempty.or(base.notifempty),
+        }
+    }
+}
+
+/// logrotate sizes: bytes, or with a `k`, `M` or `G` suffix (case-insensitive).
+pub fn logrotate_size(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let (num, mult) = match v.chars().last()?.to_ascii_lowercase() {
+        'k' => (&v[..v.len() - 1], 1u64 << 10),
+        'm' => (&v[..v.len() - 1], 1 << 20),
+        'g' => (&v[..v.len() - 1], 1 << 30),
+        _ => (v, 1),
+    };
+    num.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Parses logrotate's state file (`"/path" YYYY-M-D-H:M:S` per line, or the
+/// older `YYYY-M-D`) into path -> Unix seconds (UTC; logrotate writes local
+/// time, so values can be off by the UTC offset).
+pub fn parse_logrotate_state(text: &str) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for line in text
+        .lines()
+        .skip_while(|l| l.starts_with("logrotate state"))
+    {
+        let line = line.trim();
+        let (path, date) = if let Some(rest) = line.strip_prefix('"') {
+            match rest.split_once('"') {
+                Some((p, d)) => (p, d.trim()),
+                None => continue,
+            }
+        } else {
+            match line.rsplit_once(char::is_whitespace) {
+                Some((p, d)) => (p.trim(), d.trim()),
+                None => continue,
+            }
+        };
+        let mut f = date.split(['-', ':']).map(|x| x.parse::<i64>());
+        let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+            continue;
+        }
+        let hms: Vec<i64> = f.map_while(Result::ok).collect();
+        let secs = crate::util::days_from_civil(y, m as u32, d as u32) * 86_400
+            + hms.first().copied().unwrap_or(0) * 3600
+            + hms.get(1).copied().unwrap_or(0) * 60
+            + hms.get(2).copied().unwrap_or(0);
+        out.insert(path.to_string(), secs);
+    }
+    out
+}
+
+/// State files logrotate uses by default on common distributions.
+const LOGROTATE_STATE: [&str; 3] = [
+    "/var/lib/logrotate/status",
+    "/var/lib/logrotate/logrotate.status",
+    "/var/lib/logrotate.status",
+];
 
 /// A cron entry or timer service and the absolute paths it references.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,8 +582,18 @@ fn read_text(root: &Sysroot, path: &str, budget: &mut Budget) -> Option<Result<S
 
 /// Parses logrotate configuration text: rule patterns, and `include`
 /// targets.
-pub fn parse_logrotate(text: &str) -> (Vec<String>, Vec<String>) {
-    let mut patterns = Vec::new();
+/// A logrotate block: its patterns and effective settings.
+pub type RotateBlock = (Vec<String>, Directives);
+
+/// Parses a logrotate configuration into blocks `(patterns, settings)`,
+/// include targets, and the global settings in effect at the end of the
+/// file. `globals` are the defaults inherited from the including file.
+pub fn parse_logrotate_blocks(
+    text: &str,
+    mut globals: Directives,
+) -> (Vec<RotateBlock>, Vec<String>, Directives) {
+    let mut blocks: Vec<RotateBlock> = Vec::new();
+    let mut current = Directives::default();
     let mut includes = Vec::new();
     let mut pending: Vec<String> = Vec::new();
     let mut depth = 0usize;
@@ -463,7 +617,21 @@ pub fn parse_logrotate(text: &str) -> (Vec<String>, Vec<String>) {
                 in_script = true;
             } else if line.starts_with('}') {
                 depth -= 1;
+                if depth == 0 {
+                    if let Some(b) = blocks.last_mut() {
+                        b.1 = current.over(globals);
+                    }
+                }
+            } else {
+                current.apply(line);
             }
+            continue;
+        }
+        if !line.contains('{')
+            && !line.starts_with('/')
+            && !line.starts_with('"')
+            && globals.apply(line)
+        {
             continue;
         }
         let mut rest = line;
@@ -496,14 +664,15 @@ pub fn parse_logrotate(text: &str) -> (Vec<String>, Vec<String>) {
             pending.push(tok);
         }
         if opens {
-            patterns.append(&mut pending);
+            current = Directives::default();
+            blocks.push((std::mem::take(&mut pending), globals));
             depth += 1;
             if line.trim_end().ends_with('}') {
                 depth -= 1; // one-line block
             }
         }
     }
-    (patterns, includes)
+    (blocks, includes, globals)
 }
 
 /// Splits a crontab line into its command, or `None` for comments,
@@ -715,6 +884,9 @@ fn collect_logrotate(
 ) {
     let mut queue: VecDeque<String> = VecDeque::from(["/etc/logrotate.conf".to_string()]);
     let mut seen = BTreeSet::new();
+    // Globals set in logrotate.conf before an include apply to the included
+    // files; tracking them per file in order is close enough for defaults.
+    let mut globals = Directives::default();
     while let Some(target) = queue.pop_front() {
         if !seen.insert(target.clone()) {
             continue;
@@ -752,10 +924,23 @@ fn collect_logrotate(
         }
         match read_text(root, &target, budget) {
             Some(Ok(text)) => {
-                let (patterns, includes) = parse_logrotate(&text);
-                inv.logrotate
-                    .rules
-                    .extend(patterns.into_iter().map(|p| (p, target.clone())));
+                let (blocks, includes, g) = parse_logrotate_blocks(&text, globals);
+                if target == "/etc/logrotate.conf" {
+                    globals = g;
+                }
+                for (patterns, d) in blocks {
+                    inv.logrotate
+                        .rules
+                        .extend(patterns.into_iter().map(|pattern| LogrotateRule {
+                            pattern,
+                            file: target.clone(),
+                            period_s: d.period_s,
+                            max_bytes: d.max_bytes,
+                            min_bytes: d.min_bytes,
+                            size_only: d.size_only.unwrap_or(false),
+                            notifempty: d.notifempty.unwrap_or(false),
+                        }));
+                }
                 queue.extend(includes);
             }
             Some(Err(ReadError::NotFound)) | None => {}
@@ -764,6 +949,19 @@ fn collect_logrotate(
     }
     if inv.logrotate.rules.is_empty() {
         return;
+    }
+    for f in LOGROTATE_STATE {
+        match root.read_limited(f, 4 << 20) {
+            Ok(t) => {
+                inv.logrotate.last_rotated = parse_logrotate_state(&t);
+                break;
+            }
+            Err(ReadError::NotFound) => {}
+            Err(e) => {
+                inv.gap(f, &e);
+                break;
+            }
+        }
     }
     if enabled_timers(root).contains("logrotate.timer") {
         inv.logrotate.scheduled = Some("logrotate.timer is enabled".into());
@@ -975,6 +1173,8 @@ fn walk_varlog(root: &Sysroot, inv: &mut LogInventory) -> Vec<(String, u64)> {
             let Ok(st) = root.lstat(&p) else { continue };
             match st.kind {
                 FileKind::Dir if depth + 1 < VARLOG_MAX_DEPTH => queue.push_back((p, depth + 1)),
+                // Fixed-size binary databases (one record per user), not logs.
+                FileKind::File if matches!(n.as_str(), "lastlog" | "faillog" | "tallylog") => {}
                 FileKind::File if !looks_rotated(&n) => out.push((p, st.size)),
                 _ => {}
             }
@@ -1000,17 +1200,23 @@ fn open_for_write(root: &Sysroot, pid: u32, fd: u32) -> Option<bool> {
     Some(flags & 0o3 != 0) // O_WRONLY or O_RDWR
 }
 
+/// The logrotate rule whose pattern matches `path`.
+fn covering_rule<'a>(inv: &'a LogInventory, path: &str) -> Option<&'a LogrotateRule> {
+    inv.logrotate
+        .rules
+        .iter()
+        .find(|r| glob_match(&r.pattern, path) || r.pattern == path)
+}
+
 /// Static rotation evidence for one file.
 fn rotation_evidence(root: &Sysroot, inv: &LogInventory, path: &str, now_s: i64) -> Vec<String> {
     let mut ev = Vec::new();
     if let Some(how) = &inv.logrotate.scheduled {
-        if let Some((pat, file)) = inv
-            .logrotate
-            .rules
-            .iter()
-            .find(|(p, _)| glob_match(p, path) || p == path)
-        {
-            ev.push(format!("logrotate rule {pat} in {file} ({how})"));
+        if let Some(r) = covering_rule(inv, path) {
+            ev.push(format!(
+                "logrotate rule {} in {} ({how})",
+                r.pattern, r.file
+            ));
         }
     }
     for j in &inv.jobs {
@@ -1213,7 +1419,11 @@ pub fn inventory(
         if !matches!(source, LogSource::Deleted { .. }) {
             rotation.extend(rotation_evidence(root, &inv, &path, now_s));
         }
+        let logrotate = covering_rule(&inv, &path).cloned();
+        let last_rotated = inv.logrotate.last_rotated.get(&path).copied();
         inv.tracked.push(TrackedLog {
+            logrotate,
+            last_rotated,
             mount: mount_of(&real, &path),
             unbounded_container: is_container && engine_bound.is_none(),
             path,
@@ -1286,5 +1496,74 @@ mod tests {
         assert!(!is_rotated_sibling("api-out.log", "api-out__.log"));
         assert!(!is_rotated_sibling("api-out.log", "api-out__x.log"));
         assert!(!is_rotated_sibling("api-out.log", "api-other.log"));
+    }
+
+    #[test]
+    fn logrotate_blocks_carry_frequency_and_size_with_global_defaults() {
+        let conf = "weekly\nrotate 4\ncreate\ninclude /etc/logrotate.d\n";
+        let (b, inc, g) = parse_logrotate_blocks(conf, Directives::default());
+        assert!(b.is_empty());
+        assert_eq!(inc, vec!["/etc/logrotate.d"]);
+        assert_eq!(
+            g,
+            Directives {
+                period_s: Some(604_800),
+                ..Default::default()
+            }
+        );
+        // Debian's /etc/logrotate.d/rsyslog: no frequency of its own.
+        let rsyslog = "/var/log/syslog\n/var/log/daemon.log\n{\n\trotate 4\n\tmissingok\n\tpostrotate\n\t\tdaily\n\t\t/usr/lib/rsyslog/rsyslog-rotate\n\tendscript\n}\n/var/log/app.log {\n  daily\n  maxsize 100M\n}\n/srv/x.log { hourly; }\n/srv/y.log {\n  size=2G\n}\n";
+        let (b, _, _) = parse_logrotate_blocks(rsyslog, g);
+        assert_eq!(b[0].0, vec!["/var/log/syslog", "/var/log/daemon.log"]);
+        assert_eq!(
+            b[0].1,
+            Directives {
+                period_s: Some(604_800),
+                ..Default::default()
+            },
+            "global weekly; 'daily' inside a script is ignored"
+        );
+        assert_eq!(
+            b[1].1,
+            Directives {
+                period_s: Some(86_400),
+                max_bytes: Some(100 << 20),
+                size_only: Some(false),
+                ..Default::default()
+            }
+        );
+        assert_eq!(b[3].1.max_bytes, Some(2 << 30));
+        assert_eq!(b[3].1.size_only, Some(true));
+        let (w, _, _) = parse_logrotate_blocks(
+            "/var/log/wtmp {\n monthly\n minsize 1M\n notifempty\n}\n",
+            Directives::default(),
+        );
+        assert_eq!(w[0].1.min_bytes, Some(1 << 20));
+        assert_eq!(w[0].1.notifempty, Some(true));
+        assert_eq!(logrotate_size("100k"), Some(100 << 10));
+        assert_eq!(logrotate_size("100"), Some(100));
+        assert_eq!(logrotate_size("1G"), Some(1 << 30));
+        assert_eq!(logrotate_size("x"), None);
+        assert_eq!(logrotate_size(""), None);
+        assert_eq!(logrotate_size("99999999999999999999G"), None);
+    }
+
+    #[test]
+    fn logrotate_state_parsing() {
+        let st = parse_logrotate_state(
+            "logrotate state -- version 2\n\"/var/log/syslog\" 2026-11-1-6:25:1\n\"/var/log/a b.log\" 2026-12-24-0:0:0\n/var/log/old.log 2025-1-31\n\"/bad\" 2026-13-1-0:0:0\n\"/bad2\" garbage\n",
+        );
+        assert_eq!(
+            st.get("/var/log/syslog"),
+            Some(&(crate::util::days_from_civil(2026, 11, 1) * 86_400 + 6 * 3600 + 25 * 60 + 1))
+        );
+        assert!(st.contains_key("/var/log/a b.log"));
+        assert_eq!(
+            st.get("/var/log/old.log"),
+            Some(&(crate::util::days_from_civil(2025, 1, 31) * 86_400))
+        );
+        assert!(!st.contains_key("/bad") && !st.contains_key("/bad2"));
+        assert_eq!(crate::util::days_from_civil(1970, 1, 1), 0);
+        assert_eq!(crate::util::days_from_civil(2000, 3, 1), 11_017);
     }
 }
