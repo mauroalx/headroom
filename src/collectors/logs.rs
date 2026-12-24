@@ -967,7 +967,9 @@ fn walk_varlog(root: &Sysroot, inv: &mut LogInventory) -> Vec<(String, u64)> {
         remaining = remaining.saturating_sub(names.len());
         for n in names {
             let p = format!("{dir}/{n}");
-            if p == "/var/log/journal" {
+            // The journal has its own rule (LOG-003); the installer's
+            // records are written once at install time.
+            if p == "/var/log/journal" || p == "/var/log/installer" {
                 continue;
             }
             let Ok(st) = root.lstat(&p) else { continue };

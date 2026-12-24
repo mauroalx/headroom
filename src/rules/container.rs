@@ -148,7 +148,10 @@ impl Rule for ContainerLimits {
                 id,
                 Outcome::Healthy,
                 scope(c),
-                format!("container {}: limits set", c.name),
+                format!(
+                    "container {}: no OOM kill, open-file limit adequate",
+                    c.name
+                ),
             )
             .evidence(
                 "memory",

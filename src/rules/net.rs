@@ -447,7 +447,12 @@ impl Rule for BacklogSizing {
                 id,
                 Outcome::Healthy,
                 scope,
-                format!(":{} backlog {} (queue {})", l.port, backlog, l.ack_backlog),
+                format!(
+                    "{} backlog {} (queue {})",
+                    l.endpoint(),
+                    backlog,
+                    l.ack_backlog
+                ),
             )));
         }
         out
