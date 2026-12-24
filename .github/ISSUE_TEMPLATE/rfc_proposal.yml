@@ -1,0 +1,29 @@
+name: RFC proposal
+description: Discuss an idea that will need an RFC (new command or flag, output format, data source, dependency).
+labels: ["rfc"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is for early discussion. The RFC itself is a pull request adding
+        `docs/rfcs/NNNN-title.md` from `docs/rfcs/TEMPLATE.md`; see docs/rfcs/README.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Production problem
+      description: The failure mode this would detect or the workflow it would improve.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: New data, privileges or outputs
+      description: Anything headroom would newly read, need, write or print.
+    validations:
+      required: false

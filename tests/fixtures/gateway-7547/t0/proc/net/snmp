@@ -1,0 +1,2 @@
+Tcp: RtoAlgorithm CurrEstab InSegs OutSegs RetransSegs
+Tcp: 1 900 1000 1000 0

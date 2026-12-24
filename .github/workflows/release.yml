@@ -1,0 +1,126 @@
+name: release
+
+# Publishes a GitHub Release for a version tag (RFC 0004). Releases are
+# published only from the public repository; elsewhere, and for manual
+# dry runs, the workflow stops after building and uploading the archive as
+# a workflow artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to validate and build (dry run: nothing is published)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  PUBLISH_REPO: mauroalx/headroom
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: check
+        name: Tag matches Cargo.toml and is on main
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          # A dry run may name a tag that does not exist yet: check it
+          # against the checked-out commit instead.
+          if git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then commit="$TAG"; else commit=HEAD; fi
+          out=$(scripts/release-check.sh "$TAG" "$commit")
+          echo "$out" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Fixtures are reproducible
+        run: |
+          python3 tests/fixtures/gen_gateway_7547.py
+          git diff --exit-code tests/fixtures
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@fe2a6b492f0a6e876680b967f83ad7deee724673 # 1.85
+      - run: cargo check --locked
+
+  build:
+    needs: [verify, msrv]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      # The bundled SQLite is C code and needs a musl C compiler.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Static, and reports the tag's version
+        run: |
+          bin="target/$TARGET/release/headroom"
+          file "$bin" | grep -q 'static'
+          test "$("$bin" --version)" = "headroom ${TAG#v}"
+          "$bin" rules list >/dev/null
+      - name: Package and checksum
+        run: |
+          name="headroom-${TAG#v}-x86_64-linux-musl"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/headroom" LICENSE NOTICE README.md "dist/$name/"
+          # Fixed order, owner and timestamps: the archive depends only on
+          # its contents.
+          epoch=$(git log -1 --format=%ct)
+          tar -C dist --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+            -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+          rm -r "dist/$name"
+          (cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    if: github.event_name == 'push' && github.repository == 'mauroalx/headroom'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-dist
+          path: dist
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create the release
+        run: |
+          flags=""
+          [ "$PRERELEASE" = true ] && flags="--prerelease"
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "headroom $TAG" $flags

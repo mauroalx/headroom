@@ -1,0 +1,5 @@
+[Unit]
+Description=Telemetry gateway
+
+[Service]
+ExecStart=/opt/gw/bin/uvicorn app:main --port 7547 --backlog 2048

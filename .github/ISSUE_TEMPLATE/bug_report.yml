@@ -1,0 +1,45 @@
+name: Wrong or missing finding
+description: headroom reported something false, missed a real problem, or failed.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        False positives and false negatives are the bugs that matter most here.
+        Please attach output produced with `--redact`, and check it before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The finding (rule ID and title) or error, and why you believe it is wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What is actually true on the host, and how you know (commands, metrics, incident).
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: headroom output
+      description: "`headroom inspect --redact` or `headroom review show <id> --redact --json`, trimmed to the relevant part."
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: headroom version
+      placeholder: "headroom --version"
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Distribution, kernel, environment
+      placeholder: "Debian 13, 6.12.x, KVM guest, run as root"
+    validations:
+      required: true

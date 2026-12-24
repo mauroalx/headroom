@@ -1,0 +1,25 @@
+name: New rule or check
+description: Propose a check inside an existing domain (FD, NET, NIC, CPU, MEM, IO, LOG, VIRT, CONTAINER).
+labels: ["rule"]
+body:
+  - type: textarea
+    id: failure
+    attributes:
+      label: Failure mode
+      description: What breaks in production, and what users observe when it does.
+    validations:
+      required: true
+  - type: textarea
+    id: signal
+    attributes:
+      label: Kernel signals
+      description: Which /proc, /sys or netlink values show it, and how they distinguish an issue from a healthy host.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Threshold source
+      description: Kernel documentation, man page, vendor guidance or measured data behind any threshold.
+    validations:
+      required: true

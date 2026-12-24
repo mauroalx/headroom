@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="headroom">
+  
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#09090B" stroke="#27272A" stroke-width="4" />
+
+  
+  <path fill="#FAFAFA" d="
+    M 140 134
+    A 6 6 0 0 1 146 128
+    H 182
+    A 6 6 0 0 1 188 134
+    V 240
+    H 312
+    A 60 60 0 0 1 372 300
+    V 378
+    A 6 6 0 0 1 366 384
+    H 330
+    A 6 6 0 0 1 324 378
+    V 300
+    A 12 12 0 0 0 312 288
+    H 188
+    V 378
+    A 6 6 0 0 1 182 384
+    H 146
+    A 6 6 0 0 1 140 378
+    Z" />
+
+  
+  <rect x="232" y="128" width="140" height="48" rx="6" fill="#10B981" />
+</svg>

@@ -1,0 +1,14 @@
+{
+ "listeners": [
+  {
+   "family": 2,
+   "addr": "0.0.0.0",
+   "port": 7547,
+   "ack_backlog": 2049,
+   "max_ack_backlog": 2048,
+   "inode": 555001,
+   "uid": 0
+  }
+ ],
+ "connections": []
+}
