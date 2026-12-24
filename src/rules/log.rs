@@ -964,8 +964,8 @@ fn lag_finding(file: &str, mount: &str, hits: &[Hit], u: Option<&FsUsage>, now_s
     for h in hits {
         let why: Vec<&str> = h.reasons.iter().map(|r| r.1.as_str()).collect();
         f = f.evidence(
-            h.log.path.clone(),
-            format!("{}; {}", fmt_bytes(h.log.size), why.join("; ")),
+            format!("{} ({})", h.log.path, fmt_bytes(h.log.size)),
+            why.join("; "),
             "stat",
         );
         if let Some(last) = h.log.last_rotated {
