@@ -27,7 +27,7 @@ no runtime on the target host.
 ### From a release
 
 ```sh
-V=0.2.3   # see https://github.com/mauroalx/headroom/releases
+V=0.3.0   # see https://github.com/mauroalx/headroom/releases
 curl -fLO https://github.com/mauroalx/headroom/releases/download/v$V/headroom-$V-x86_64-linux-musl.tar.gz
 curl -fLO https://github.com/mauroalx/headroom/releases/download/v$V/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing

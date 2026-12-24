@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "headroom"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "clap",
  "ed25519-dalek",
