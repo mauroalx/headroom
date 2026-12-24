@@ -457,7 +457,7 @@ impl Rule for Capacity {
                 let mut actions = vec![Action::AppSetting {
                     description: format!(
                         "Find what uses the space: `sudo du -xh --max-depth=2 {mp} | sort -h | tail -20`. \
-                         Logs named above are handled by the LOG-001/LOG-005 steps of this plan."
+                         The largest logs listed in this finding are handled by the LOG-001/LOG-005 steps of this plan."
                     ),
                 }];
                 if m.source.starts_with("/dev/mapper/") {

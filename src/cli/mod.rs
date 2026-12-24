@@ -1,5 +1,6 @@
 //! Command-line interface: argument parsing, command dispatch and output.
 
+mod plan_style;
 pub mod render;
 pub mod style;
 pub mod uninstall;
@@ -358,7 +359,7 @@ pub fn run(cli: Cli) -> Result<u8, String> {
             }
             Ok(EXIT_OK)
         }
-        Command::Plan(a) => plan(a),
+        Command::Plan(a) => plan(a, &st),
         Command::Flush(a) => flush(a),
         Command::Uninstall(a) => uninstall::run(a),
         Command::Rules(RulesCmd::List { json: as_json }) => {
@@ -567,7 +568,7 @@ fn watch_cmd(sysroot: &Option<PathBuf>, w: WatchCmd, st: &Style) -> Result<u8, S
     }
 }
 
-fn plan(a: PlanArgs) -> Result<u8, String> {
+fn plan(a: PlanArgs, st: &Style) -> Result<u8, String> {
     let r = store_for_read()?.load(&a.id)?;
     let p = planner::build(&r);
     let text = planner::render(&r, &p);
@@ -584,8 +585,9 @@ fn plan(a: PlanArgs) -> Result<u8, String> {
             }
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
+        // Files get the plain text; only the terminal gets colors.
         let files = p.write_to(dir, &text)?;
-        out(&text)?;
+        out(&plan_style::colorize(&text, st))?;
         let mut s = format!(
             "\nWrote {} file(s) to {} (nothing was installed):\n",
             files.len(),
@@ -596,7 +598,7 @@ fn plan(a: PlanArgs) -> Result<u8, String> {
         }
         out(&s)?;
     } else {
-        out(&text)?;
+        out(&plan_style::colorize(&text, st))?;
     }
     Ok(EXIT_OK)
 }
