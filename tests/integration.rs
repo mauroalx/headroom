@@ -1097,27 +1097,55 @@ fn golden_full_varlog_despite_logrotate_rule() {
         ev.contains("largest log: /var/log/syslog") && ev.contains("rotated (see LOG-005)"),
         "{ev}"
     );
-    // Both logs are named as filling the full disk; syslog also stalled.
-    let syslog = has(
-        &r,
-        "LOG-005",
-        "confirmed_issue",
-        "/var/log/syslog: logrotate covers it, but holds",
-    );
-    let daemon = has(
-        &r,
-        "LOG-005",
-        "confirmed_issue",
-        "/var/log/daemon.log: logrotate covers it, but holds",
-    );
-    assert!(syslog && daemon, "{:?}", outcomes(&r, "LOG-005"));
-    let notes = r["findings"].to_string();
+    // One finding for the shared rsyslog rule names both logs; the plan
+    // therefore has one step for them.
+    let lag: Vec<&Value> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "LOG-005")
+        .collect();
+    assert_eq!(lag.len(), 1, "{lag:#?}");
+    assert_eq!(lag[0]["outcome"], "confirmed_issue");
+    let title = lag[0]["title"].as_str().unwrap();
     assert!(
-        notes.contains("last rotated") && notes.contains("weekly"),
-        "stalled rotation noted"
+        title.starts_with(
+            "/var/log/syslog, /var/log/daemon.log: logrotate covers them, but syslog holds"
+        ),
+        "{title}"
     );
+    let ev = lag[0]["evidence"].to_string();
+    assert!(
+        ev.contains("last rotated") && ev.contains("weekly"),
+        "stalled rotation noted: {ev}"
+    );
+    assert!(
+        ev.contains("since then ~") && ev.contains("/day"),
+        "average growth since rotation: {ev}"
+    );
+    let notes = r["findings"].to_string();
     assert!(
         !notes.contains("/var/log/lastlog"),
         "lastlog is a database, not a log"
     );
+    assert!(
+        has(&r, "IO-005", "healthy", "already full, see IO-004"),
+        "{:?}",
+        outcomes(&r, "IO-005")
+    );
+
+    // The plan: one step for the shared rule, IO-004 has its own step with
+    // the LVM hint, and nothing is left "without an automatic plan".
+    let fxs = fx.0.to_str().unwrap();
+    assert!(
+        headroom(&home.0, &["--sysroot", fxs, "inspect"])
+            .status
+            .success()
+    );
+    let plan = String::from_utf8(headroom(&home.0, &["plan", "latest"]).stdout).unwrap();
+    assert_eq!(plan.matches("[LOG-005]").count(), 1, "{plan}");
+    assert!(plan.contains("Free space on /var/log [IO-004]"), "{plan}");
+    assert!(plan.contains("lvextend -r"), "{plan}");
+    let unplanned = plan.split("without an automatic plan").nth(1).unwrap_or("");
+    assert!(!unplanned.contains("IO-004"), "{plan}");
 }

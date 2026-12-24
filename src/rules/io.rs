@@ -453,6 +453,31 @@ impl Rule for Capacity {
                         },
                     );
                 }
+                let mp = shell_quote(&m.mount_point);
+                let mut actions = vec![Action::AppSetting {
+                    description: format!(
+                        "Find what uses the space: `sudo du -xh --max-depth=2 {mp} | sort -h | tail -20`. \
+                         Logs named above are handled by the LOG-001/LOG-005 steps of this plan."
+                    ),
+                }];
+                if m.source.starts_with("/dev/mapper/") {
+                    actions.push(Action::AppSetting {
+                        description: format!(
+                            "{} is an LVM/device-mapper volume: if its volume group has free space (`sudo vgs`), \
+                             grow it online with `sudo lvextend -r -L +5G {}`.",
+                            m.mount_point,
+                            shell_quote(&m.source)
+                        ),
+                    });
+                }
+                f = f.remediation(Remediation {
+                    summary: format!("Free space on {}", m.mount_point),
+                    why: "Every writer on this filesystem fails once it is full; the space must be freed or the filesystem grown.".into(),
+                    side_effects: vec!["[RISK] Deleting or truncating files loses their data: check what they are first.".into()],
+                    restart: None,
+                    actions,
+                    verify: vec![format!("df -h {mp}")],
+                });
             }
             out.push(f);
         }
@@ -597,14 +622,39 @@ impl Rule for FillRate {
             out.push(f);
         }
         if out.is_empty() {
-            out.push(
-                Finding::new(
-                    id,
-                    Outcome::Healthy,
-                    Scope::Host,
-                    "No filesystem fills within 24 hours",
+            // A filesystem that is already full cannot shrink further, so
+            // "nothing fills" must not read as "all is well" for it.
+            let full: Vec<String> = ctx
+                .inventory
+                .mounts
+                .as_ref()
+                .map(|ms| {
+                    ms.iter()
+                        .filter_map(|m| {
+                            let u = m.usage.as_ref().ok()?;
+                            let used = u.blocks.saturating_sub(u.bfree);
+                            let pctv = pct(used as f64, used.saturating_add(u.bavail) as f64);
+                            (capacity_outcome(pctv, 0.0, u.bavail.saturating_mul(u.frsize))
+                                == Outcome::ConfirmedIssue)
+                                .then(|| m.mount_point.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let title = if full.is_empty() {
+                "No filesystem fills within 24 hours".to_string()
+            } else {
+                format!(
+                    "No other filesystem fills within 24 hours ({} already full, see IO-004)",
+                    full.join(", ")
                 )
-                .evidence("filesystems measured", checked.to_string(), "statvfs"),
+            };
+            out.push(
+                Finding::new(id, Outcome::Healthy, Scope::Host, title).evidence(
+                    "filesystems measured",
+                    checked.to_string(),
+                    "statvfs",
+                ),
             );
         }
         out
