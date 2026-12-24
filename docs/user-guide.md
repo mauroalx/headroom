@@ -313,6 +313,42 @@ it.
 Each privilege level has its own store: reviews saved with `sudo` need
 `sudo headroom flush`. headroom keeps no state outside the store.
 
+### Updating
+
+At an interactive terminal, headroom checks once a day whether a newer
+release exists and, if so, prints one line after the command:
+
+```text
+headroom 0.2.4 is available (you have 0.2.1). Run `headroom update`.
+```
+
+The check never runs in scripts, pipes, with `--json`, or in detached
+campaigns. It sends nothing about the host, and it stays quiet when the
+host is offline. Set `HEADROOM_NO_UPDATE_CHECK=1` to turn it off.
+
+```sh
+sudo headroom update                # the latest release
+sudo headroom update --check        # only say what would be installed
+sudo headroom update --to 0.2.2     # a specific version, newer or older
+```
+
+When the installed version is two or more releases behind, `update` asks
+whether to install the latest or another version. A version you type is
+accepted only if it exists as a published release.
+
+Before anything on disk changes, the download is verified:
+- `SHA256SUMS` must carry a valid signature from headroom's release key,
+  which is built into the binary;
+- the archive must match its SHA-256 in that file;
+- the archive must contain exactly the expected files.
+
+A modified archive is refused wherever it came from, because whoever
+modified it cannot produce the signature. The binary is then replaced
+atomically: a crash leaves the old or the new one, never a partial file.
+Permissions work as for `uninstall`: a root install needs `sudo`, and a
+package-managed binary is refused. Releases older than the first one with
+`update` support carry no signature, so install them by hand.
+
 ### Uninstalling
 
 ```sh
@@ -635,6 +671,7 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `rules explain RULE` | Criteria, sources and references of one check |
 | `flush` | Delete stored reviews and finished campaigns (asks first) |
 | `uninstall` | Remove the binary, and with `--purge` its stored data (asks first) |
+| `update` | Install a newer (or chosen) release after verifying it |
 
 `headroom <command> --help` lists every option of a command.
 
@@ -659,7 +696,9 @@ On v1, some signals have no equivalent and stay unevaluated:
 | `--older-than DURATION` | flush | Only delete data older than this |
 | `--all` | flush | Also stop running campaigns and delete everything |
 | `--purge` | uninstall | Also remove the store, stopping running campaigns |
-| `-y`, `--yes` | flush, uninstall | Do not ask; required without a terminal |
+| `--to X.Y.Z` | update | Install this version instead of the latest |
+| `--check` | update | Only report what would be installed |
+| `-y`, `--yes` | flush, uninstall, update | Do not ask; required without a terminal |
 | `--color WHEN` | all | `auto` (default), `always` or `never` |
 
 Durations accept `ms`, `s`, `m`, `h` and `d` (`90s`, `15m`, `2h`, `7d`);
@@ -673,6 +712,7 @@ followed by `B` or `iB` (`500M`, `2GiB`); all are binary multiples.
 | `HEADROOM_HOME` | Store directory, overriding the defaults |
 | `XDG_STATE_HOME` | Base for the default store of non-root users |
 | `NO_COLOR` | Disable colour, as if `--color never` |
+| `HEADROOM_NO_UPDATE_CHECK` | Set to any value to disable the daily release check |
 
 ## 15. Troubleshooting
 

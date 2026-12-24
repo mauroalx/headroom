@@ -104,7 +104,11 @@ git push origin v0.2.0
 The release workflow checks the tag against `Cargo.toml` and `main`, runs
 the full CI gate, and publishes the static binary, `SHA256SUMS` and a
 provenance attestation with generated release notes
-([RFC 0004](docs/rfcs/0004-release-automation.md)).
+([RFC 0004](docs/rfcs/0004-release-automation.md)). It also signs
+`SHA256SUMS` with the Ed25519 key in the `HEADROOM_SIGNING_KEY` Actions
+secret; `headroom update` refuses releases without a valid signature
+([RFC 0007](docs/rfcs/0007-update.md)). A release cannot be published
+without that secret.
 
 ## License
 

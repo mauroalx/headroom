@@ -55,3 +55,4 @@ Statuses: `Draft` · `Accepted` · `Rejected` · `Implemented` · `Superseded`.
 | [0004](0004-release-automation.md) | Automated releases with binaries, checksums and provenance | Implemented |
 | [0005](0005-flush.md) | `headroom flush` to delete stored reviews and campaign data | Implemented |
 | [0006](0006-uninstall.md) | `headroom uninstall` | Implemented |
+| [0007](0007-update.md) | Update notice and `headroom update` | Implemented |
