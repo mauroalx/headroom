@@ -91,6 +91,13 @@ jobs:
             -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
           rm -r "dist/$name"
           (cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS)
+      # Dry runs (manual, maintainers only) also sign, so the secret is
+      # checked against the public key in the source before any release.
+      - name: Sign SHA256SUMS (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HEADROOM_SIGNING_KEY: ${{ secrets.HEADROOM_SIGNING_KEY }}
+        run: scripts/sign-sums.sh dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dist
@@ -110,11 +117,20 @@ jobs:
       PRERELEASE: ${{ needs.verify.outputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-dist
           path: dist
       - run: cd dist && sha256sum -c SHA256SUMS
+      # RFC 0007: `headroom update` installs only archives whose SHA256SUMS
+      # carries a valid signature from this key. No key, no release.
+      - name: Sign SHA256SUMS
+        env:
+          HEADROOM_SIGNING_KEY: ${{ secrets.HEADROOM_SIGNING_KEY }}
+        run: scripts/sign-sums.sh dist
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: dist/*.tar.gz
@@ -122,5 +138,5 @@ jobs:
         run: |
           flags=""
           [ "$PRERELEASE" = true ] && flags="--prerelease"
-          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "headroom $TAG" $flags

@@ -4,6 +4,7 @@ mod plan_style;
 pub mod render;
 pub mod style;
 pub mod uninstall;
+mod update;
 pub mod watch;
 
 use std::io::Write as _;
@@ -70,6 +71,21 @@ pub enum Command {
     Flush(FlushArgs),
     /// Remove this headroom binary, and with --purge its stored data.
     Uninstall(UninstallArgs),
+    /// Check for a newer release and install it (verified before use).
+    Update(UpdateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Install this version instead of the latest (newer or older).
+    #[arg(long, value_name = "X.Y.Z")]
+    pub to: Option<String>,
+    /// Only report what would be installed.
+    #[arg(long)]
+    pub check: bool,
+    /// Do not ask for confirmation (required when stdin is not a terminal).
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -301,6 +317,31 @@ fn check_tag(tag: &Option<String>) -> Result<(), String> {
 }
 
 pub fn run(cli: Cli) -> Result<u8, String> {
+    // The update notice is for people at a terminal running a real host
+    // inspection or browsing results: never for JSON, fixtures, or the
+    // update and removal commands themselves.
+    let json = match &cli.command {
+        Command::Inspect(a) => a.json,
+        Command::Reviews { json } => *json,
+        Command::Review(ReviewCmd::Show { json, .. })
+        | Command::Review(ReviewCmd::Diff { json, .. }) => *json,
+        Command::Rules(RulesCmd::List { json })
+        | Command::Rules(RulesCmd::Explain { json, .. }) => *json,
+        _ => false,
+    };
+    let notify = cli.sysroot.is_none()
+        && !matches!(
+            cli.command,
+            Command::Update(_) | Command::Uninstall(_) | Command::Flush(_)
+        );
+    let res = run_command(cli);
+    if notify && matches!(res, Ok(EXIT_OK)) {
+        update::notice(json);
+    }
+    res
+}
+
+fn run_command(cli: Cli) -> Result<u8, String> {
     let st = Style::detect(cli.color);
     match cli.command {
         Command::Inspect(a) => inspect(&cli.sysroot, a, &st),
@@ -362,6 +403,7 @@ pub fn run(cli: Cli) -> Result<u8, String> {
         Command::Plan(a) => plan(a, &st),
         Command::Flush(a) => flush(a),
         Command::Uninstall(a) => uninstall::run(a),
+        Command::Update(a) => update::run(a),
         Command::Rules(RulesCmd::List { json: as_json }) => {
             if as_json {
                 let v: Vec<_> = registry::all().iter().map(|r| r.meta()).collect();
@@ -719,6 +761,13 @@ mod tests {
         for no in ["", "\n", "n", "no", "ye", "yess", "yes please", "s", "sim"] {
             assert!(!confirmed(no), "{no:?}");
         }
+    }
+
+    /// clap's own consistency checks (duplicate names, conflicting flags)
+    /// run only when a command is parsed; run them for the whole tree.
+    #[test]
+    fn command_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     /// Every command and every visible argument carries help text, so

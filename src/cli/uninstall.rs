@@ -22,7 +22,7 @@ pub fn listed_in(list: &str, path: &Path) -> bool {
 }
 
 /// The package that owns `path`, according to dpkg's file lists.
-fn dpkg_owner(path: &Path) -> Option<String> {
+pub(crate) fn dpkg_owner(path: &Path) -> Option<String> {
     let rd = fs::read_dir("/var/lib/dpkg/info").ok()?;
     for e in rd.take(MAX_DPKG_LISTS).flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -45,7 +45,7 @@ fn dpkg_owner(path: &Path) -> Option<String> {
 }
 
 /// Whether this process may create and delete entries in `dir`.
-fn can_modify(dir: &Path) -> bool {
+pub(crate) fn can_modify(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
         return false;
     };
@@ -54,7 +54,7 @@ fn can_modify(dir: &Path) -> bool {
 }
 
 /// The executable this process was started from.
-fn current_binary() -> Result<PathBuf, String> {
+pub(crate) fn current_binary() -> Result<PathBuf, String> {
     let exe = fs::read_link("/proc/self/exe")
         .map_err(|e| format!("cannot resolve the running binary: {e}"))?;
     let s = exe.to_string_lossy();

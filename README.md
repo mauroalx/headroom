@@ -65,8 +65,11 @@ $ sudo headroom inspect
 - **Read-only.** headroom never writes to `/etc`, `/proc/sys` or `/sys`,
   never restarts anything, and starts no other programs. Plans are text for
   you to review and apply.
-- **Local and deterministic.** No network calls, no telemetry, no machine
-  learning. The same input gives the same output.
+- **Local and deterministic.** Inspection makes no network requests, and
+  there is no telemetry and no machine learning. The same input gives the
+  same output. The only request headroom makes on its own is a daily check
+  for a newer release, at an interactive terminal; it sends nothing about
+  the host, and `HEADROOM_NO_UPDATE_CHECK=1` turns it off.
 
 headroom is a diagnostic tool and a starting point for tuning. It does not
 replace an experienced SRE or real capacity planning.
@@ -101,6 +104,10 @@ workflow from a tagged commit (needs the GitHub CLI):
 ```sh
 gh attestation verify headroom-$V-x86_64-linux-musl.tar.gz --repo mauroalx/headroom
 ```
+
+To update later: `sudo headroom update` downloads the new release and
+installs it only after verifying its signature and checksum (or without
+`sudo` for a per-user install).
 
 To remove it later: `sudo headroom uninstall --purge` (or without `sudo`
 for a per-user install).
