@@ -34,33 +34,44 @@ a failed download or a checksum mismatch stops before anything is installed:
 V=0.3.1   # see https://github.com/mauroalx/headroom/releases
 A=headroom-$V-x86_64-linux-musl
 U=https://github.com/mauroalx/headroom/releases/download/v$V
-cd "$(mktemp -d)" \
+T=$(mktemp -d) && [ -d "$T" ] && (
+  cd "$T" \
   && curl -fLO "$U/$A.tar.gz" \
   && curl -fLO "$U/SHA256SUMS" \
   && grep "  $A.tar.gz\$" SHA256SUMS | sha256sum -c - \
   && tar -xzf "$A.tar.gz" \
   && sudo install -m755 "$A/headroom" /usr/local/bin/
+)
 ```
 
-`sha256sum -c -` fails if the archive does not match or is not listed in
-`SHA256SUMS`. Without root, install it for your user instead (make sure
+Nothing is installed if the temporary directory cannot be created, a download
+fails, or the archive does not match or is not listed in `SHA256SUMS`. Without root, install it for your user instead (make sure
 `~/.local/bin` is on your `PATH`) by replacing the last line with:
 
 ```sh
   && install -D -m755 "$A/headroom" ~/.local/bin/headroom
 ```
 
-The binary is installed, not run, from the temporary directory, so a `/tmp`
+The steps run in a subshell, so your current directory does not change. The
+binary is installed, not run, from the temporary directory, so a `/tmp`
 mounted with `noexec` does not matter here; do not run it in place there.
 
 When you are done (including the optional check below), remove the
-temporary directory: `d=$PWD; cd && rm -rf "$d"`.
+temporary directory. This removes `$T` only if it is a directory that
+`mktemp -d` could have created:
+
+```sh
+case "$T" in
+  "${TMPDIR:-/tmp}"/tmp.*) rm -rf -- "$T" ;;
+  *) echo "not removing '$T'" ;;
+esac
+```
 
 To also check that the archive was built by this repository's release
 workflow from a tagged commit (needs the GitHub CLI):
 
 ```sh
-gh attestation verify "$A.tar.gz" --repo mauroalx/headroom
+gh attestation verify "$T/$A.tar.gz" --repo mauroalx/headroom
 ```
 
 ### From source
