@@ -44,12 +44,12 @@ fn usage_by_mount(ctx: &Context) -> BTreeMap<String, FsUsage> {
 
 /// Growth of a tracked log during the window, in bytes, and whether it was
 /// rotated (inode changed or size dropped).
-struct Growth {
-    bytes: u64,
-    rotated: bool,
+pub(crate) struct Growth {
+    pub(crate) bytes: u64,
+    pub(crate) rotated: bool,
 }
 
-fn growth(ctx: &Context, l: &TrackedLog) -> Option<Growth> {
+pub(crate) fn growth(ctx: &Context, l: &TrackedLog) -> Option<Growth> {
     let size = ctx.observation.gauge(&log_key(&l.stat_path, "size"))?;
     let ino = ctx.observation.gauge(&log_key(&l.stat_path, "ino"));
     let rotated = size.min < size.first || ino.is_some_and(|i| i.min != i.max);
@@ -63,7 +63,7 @@ fn growth(ctx: &Context, l: &TrackedLog) -> Option<Growth> {
     Some(Growth { bytes, rotated })
 }
 
-fn label(l: &TrackedLog) -> String {
+pub(crate) fn label(l: &TrackedLog) -> String {
     match &l.source {
         // Engine log paths repeat the 64-hex container ID twice; the name
         // identifies the container and `docker inspect` gives the path.
@@ -78,6 +78,35 @@ fn label(l: &TrackedLog) -> String {
         LogSource::Deleted { comm, .. } => format!("{} (deleted, {comm})", l.path),
         LogSource::VarLog => l.path.clone(),
     }
+}
+
+/// A growth rate as bytes per minute, the unit people reason about logs in.
+pub(crate) fn per_min(bytes_per_s: f64) -> String {
+    format!("{}/min", fmt_bytes((bytes_per_s * 60.0) as u64))
+}
+
+/// Growth expected between two rotations of `rule` at `bytes_per_s`, when the
+/// rule rotates on a schedule only. `None` when a size or maxsize directive
+/// bounds the file regardless of the schedule, or there is no schedule.
+pub(crate) fn interval_growth(
+    rule: &crate::collectors::logs::LogrotateRule,
+    bytes_per_s: f64,
+) -> Option<f64> {
+    match (rule.period_s, rule.max_bytes) {
+        (Some(p), None) => Some(bytes_per_s * p as f64),
+        _ => None,
+    }
+}
+
+/// Whether a log growing at `bytes_per_s` can fill `avail` bytes despite its
+/// rotation: it has none, or its schedule lets more than `avail` accumulate
+/// between two rotations.
+pub(crate) fn outgrows_rotation(l: &TrackedLog, bytes_per_s: f64, avail: f64) -> bool {
+    l.rotation.is_empty()
+        || l.logrotate
+            .as_ref()
+            .and_then(|r| interval_growth(r, bytes_per_s))
+            .is_some_and(|g| g >= avail)
 }
 
 fn days(s: f64) -> String {
@@ -248,7 +277,11 @@ impl Rule for Unrotated {
                      writes fail across every service on it, often including the database and the logs \
                      needed to diagnose the outage.",
                 )
-                .evidence("growth during window", format!("+{} in {}", fmt_bytes(grown), fmt_duration_ms(window_ms)), "file sizes")
+                .evidence(
+                    "growth during window",
+                    format!("+{} in {} ({})", fmt_bytes(grown), fmt_duration_ms(window_ms), per_min(rate)),
+                    "file sizes",
+                )
                 .evidence(
                     "free space",
                     avail.map(fmt_bytes).unwrap_or_else(|| "unknown".into()),
@@ -837,10 +870,16 @@ impl Rule for RotationLag {
                         ),
                     ));
                 }
-                if let (Some(p), None, true) = (rule.period_s, rule.max_bytes, ctx.windowed()) {
-                    if let Some(g) = growth(ctx, l).filter(|g| !g.rotated && g.bytes > 0) {
-                        let per_period =
-                            g.bytes as f64 / (window_ms.max(1) as f64 / 1000.0) * p as f64;
+                if let (Some(p), true) = (rule.period_s, ctx.windowed()) {
+                    let per_period = growth(ctx, l)
+                        .filter(|g| !g.rotated && g.bytes > 0)
+                        .and_then(|g| {
+                            interval_growth(
+                                rule,
+                                g.bytes as f64 / (window_ms.max(1) as f64 / 1000.0),
+                            )
+                        });
+                    if let Some(per_period) = per_period {
                         if per_period >= u.avail_bytes() as f64 {
                             let o = if window_ms >= CONFIRM_WINDOW_MS {
                                 Outcome::ConfirmedIssue
