@@ -76,33 +76,41 @@ replace an experienced SRE or real capacity planning.
 
 ## Install
 
-Download a release, check it, and put the binary on your `PATH`:
+Download a release into a new temporary directory, check it, and put the
+binary on your `PATH`. Each step runs only if the previous one succeeded, so
+a failed download or a checksum mismatch stops before anything is installed:
 
 ```sh
 V=0.3.1   # see https://github.com/mauroalx/headroom/releases
-curl -fLO https://github.com/mauroalx/headroom/releases/download/v$V/headroom-$V-x86_64-linux-musl.tar.gz
-curl -fLO https://github.com/mauroalx/headroom/releases/download/v$V/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf headroom-$V-x86_64-linux-musl.tar.gz
-sudo install -m755 headroom-$V-x86_64-linux-musl/headroom /usr/local/bin/
+A=headroom-$V-x86_64-linux-musl
+U=https://github.com/mauroalx/headroom/releases/download/v$V
+cd "$(mktemp -d)" \
+  && curl -fLO "$U/$A.tar.gz" \
+  && curl -fLO "$U/SHA256SUMS" \
+  && grep "  $A.tar.gz\$" SHA256SUMS | sha256sum -c - \
+  && tar -xzf "$A.tar.gz" \
+  && sudo install -m755 "$A/headroom" /usr/local/bin/
 ```
 
-Without root, install it for your user instead (make sure `~/.local/bin`
-is on your `PATH`):
+`sha256sum -c -` fails if the archive does not match or is not listed in
+`SHA256SUMS`. Without root, install it for your user instead (make sure
+`~/.local/bin` is on your `PATH`) by replacing the last line with:
 
 ```sh
-install -D -m755 headroom-$V-x86_64-linux-musl/headroom ~/.local/bin/headroom
+  && install -D -m755 "$A/headroom" ~/.local/bin/headroom
 ```
 
-Run these steps in a directory where programs may be executed: on hosts
-that mount `/tmp` with `noexec`, extracting there and running the binary
-in place fails with "Permission denied".
+The binary is installed, not run, from the temporary directory, so a `/tmp`
+mounted with `noexec` does not matter here; do not run it in place there.
+
+When you are done (including the optional check below), remove the
+temporary directory: `d=$PWD; cd && rm -rf "$d"`.
 
 To also check that the archive was built by this repository's release
 workflow from a tagged commit (needs the GitHub CLI):
 
 ```sh
-gh attestation verify headroom-$V-x86_64-linux-musl.tar.gz --repo mauroalx/headroom
+gh attestation verify "$A.tar.gz" --repo mauroalx/headroom
 ```
 
 To update later: `sudo headroom update` downloads the new release and
