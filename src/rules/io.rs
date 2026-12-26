@@ -518,12 +518,16 @@ static FILL: RuleMeta = RuleMeta {
     id: "IO-005",
     domain: Domain::Io,
     title: "Filesystem fill rate",
-    description: "Measures how fast each real filesystem's free space shrinks during the window, \
-                  whatever the cause, and reports only urgency: normal data growth is not a finding.",
+    description: "Measures how fast each real filesystem's free space shrinks during the window and \
+                  reports only urgency. A short window gives a deadline only when tracked logs that \
+                  rotation does not contain explain the loss; a burst from anything else is not a trend.",
     criteria: &[
-        "confirmed_issue: at the rate observed over >= 10 min the filesystem fills within 24 h",
-        "probable_issue: the same over a shorter window",
-        "healthy: free space stable, growing, or lasting beyond 24 h",
+        "confirmed_issue: at the rate observed over >= 10 min the filesystem fills within 24 h, whatever the cause",
+        "probable_issue: the same over a shorter window, when tracked logs account for >= 50% of the loss \
+         and most of that growth escapes rotation",
+        "insufficient_data: the same over a shorter window, not explained by tracked logs (a burst cannot be extrapolated)",
+        "healthy: free space stable, growing, lasting beyond 24 h, recovered during the window, \
+         or consumed by logs whose rotation keeps up",
         "insufficient_data: no observation window",
     ],
     sources: &["statvfs(2) on each mount point, sampled every interval"],
@@ -542,6 +546,53 @@ pub fn fill_rate(first_avail: f64, last_avail: f64, window_s: f64) -> Option<(f6
     Some((rate, last_avail.max(0.0) / rate))
 }
 
+/// Share of the lost space logs must account for to be named the cause;
+/// the same share of that log growth must escape rotation for the loss to
+/// count as unbounded.
+const LOG_SHARE: f64 = 0.5;
+const MAX_FILL_LOGS: usize = 3;
+
+/// A tracked log that grew during the window on one filesystem.
+struct FillLog {
+    label: String,
+    bytes: f64,
+    /// Rotation does not contain it at this rate.
+    unbounded: bool,
+    rotation: String,
+}
+
+/// Logs on `mount` that grew during the window, largest growth first.
+fn grown_logs(ctx: &Context, mount: &str, window_s: f64, avail: f64) -> Vec<FillLog> {
+    use crate::rules::log::{growth, label, outgrows_rotation};
+    let mut v: Vec<FillLog> = ctx
+        .inventory
+        .logs
+        .tracked
+        .iter()
+        .filter(|l| l.mount.as_deref() == Some(mount))
+        .filter_map(|l| {
+            let g = growth(ctx, l).filter(|g| !g.rotated && g.bytes > 0)?;
+            let bytes = g.bytes as f64;
+            let unbounded = outgrows_rotation(l, bytes / window_s, avail);
+            let rotation = if l.rotation.is_empty() {
+                "no rotation found".to_string()
+            } else if unbounded {
+                "rotation interval too long for this rate".to_string()
+            } else {
+                "rotated".to_string()
+            };
+            Some(FillLog {
+                label: label(l),
+                bytes,
+                unbounded,
+                rotation,
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| b.bytes.total_cmp(&a.bytes));
+    v
+}
+
 impl Rule for FillRate {
     fn meta(&self) -> &'static RuleMeta {
         &FILL
@@ -556,6 +607,7 @@ impl Rule for FillRate {
         let window_s = window_ms as f64 / 1000.0;
         let mut out = Vec::new();
         let mut checked = 0;
+        let mut quiet: Vec<String> = Vec::new();
         for mount in &ctx.inventory.logs.filesystems {
             let Some(g) = ctx
                 .observation
@@ -570,23 +622,64 @@ impl Rule for FillRate {
             if left > FILL_HORIZON_S {
                 continue;
             }
-            let outcome = if window_ms >= crate::rules::log::CONFIRM_WINDOW_MS {
-                Outcome::ConfirmedIssue
-            } else {
-                Outcome::ProbableIssue
+            let lost = g.first - g.last;
+            // A job that writes and then deletes (a backup replacing the
+            // previous archive) moves free space both ways; a filesystem
+            // that is really filling only loses it.
+            let freed = (g.last - g.min).max(g.max - g.first);
+            if freed >= lost {
+                quiet.push(format!(
+                    "{mount}: free space went down and back up during the window \
+                     (a periodic job, not a steady fill)"
+                ));
+                continue;
+            }
+            let logs = grown_logs(ctx, mount, window_s, g.last);
+            let by_logs: f64 = logs.iter().map(|l| l.bytes).sum();
+            let unbounded: f64 = logs.iter().filter(|l| l.unbounded).map(|l| l.bytes).sum();
+            let explained = by_logs >= LOG_SHARE * lost;
+            let long = window_ms >= crate::rules::log::CONFIRM_WINDOW_MS;
+            if explained && unbounded < LOG_SHARE * by_logs {
+                quiet.push(format!(
+                    "{mount}: shrinking, but mostly through logs whose rotation keeps up (see LOG-005)"
+                ));
+                continue;
+            }
+            let outcome = match (explained, long) {
+                (_, true) => Outcome::ConfirmedIssue,
+                (true, false) => Outcome::ProbableIssue,
+                (false, false) => Outcome::InsufficientData,
             };
-            let mut f = Finding::new(
-                id,
-                outcome,
-                Scope::Mount {
-                    path: mount.clone(),
-                },
-                format!(
-                    "{mount} fills in about {} at the observed rate",
-                    fmt_duration_ms((left * 1000.0) as u64)
-                ),
-            )
-            .detail("When it is full, every writer on this filesystem fails at once.")
+            let scope = Scope::Mount {
+                path: mount.clone(),
+            };
+            let mut f = if outcome == Outcome::InsufficientData {
+                Finding::new(
+                    id,
+                    outcome,
+                    scope,
+                    format!(
+                        "{mount} lost {} in {}, not through tracked logs",
+                        fmt_bytes(lost as u64),
+                        fmt_duration_ms(window_ms)
+                    ),
+                )
+                .detail(
+                    "A short burst from a backup, dump or cache cannot be extrapolated into a \
+                     deadline. Only a sustained trend can.",
+                )
+            } else {
+                Finding::new(
+                    id,
+                    outcome,
+                    scope,
+                    format!(
+                        "{mount} fills in about {} at the observed rate",
+                        fmt_duration_ms((left * 1000.0) as u64)
+                    ),
+                )
+                .detail("When it is full, every writer on this filesystem fails at once.")
+            }
             .evidence(
                 "free space",
                 fmt_bytes(g.last as u64),
@@ -595,28 +688,38 @@ impl Rule for FillRate {
             .evidence(
                 "shrinking by",
                 format!(
-                    "{}/s over {}",
-                    fmt_bytes(rate as u64),
-                    fmt_duration_ms(window_ms)
+                    "{} over {} ({})",
+                    fmt_bytes(lost as u64),
+                    fmt_duration_ms(window_ms),
+                    crate::rules::log::per_min(rate)
                 ),
                 format!("statvfs({mount})"),
+            )
+            .evidence(
+                "explained by tracked logs",
+                format!("{:.0}%", 100.0 * (by_logs / lost).min(1.0)),
+                "log file sizes",
             );
-            let causes: Vec<&str> = ctx
-                .inventory
-                .logs
-                .tracked
-                .iter()
-                .filter(|l| l.mount.as_deref() == Some(mount.as_str()) && l.rotation.is_empty())
-                .map(|l| l.path.as_str())
-                .take(3)
-                .collect();
-            if !causes.is_empty() {
-                f = f.note(format!(
-                    "Unrotated logs on this filesystem (see LOG-001): {}",
-                    causes.join(", ")
-                ));
+            for l in logs.iter().take(MAX_FILL_LOGS) {
+                f = f.evidence(
+                    l.label.clone(),
+                    format!(
+                        "{} ({})",
+                        crate::rules::log::per_min(l.bytes / window_s),
+                        l.rotation
+                    ),
+                    "log file size",
+                );
             }
-            if outcome == Outcome::ProbableIssue {
+            if explained {
+                f = f.note("The growth comes from logs that rotation does not contain (see LOG-001 and LOG-005).");
+            } else {
+                f = f.note(
+                    "Not explained by tracked logs: look for backups, dumps, caches or database files \
+                     on this filesystem.",
+                );
+            }
+            if !long {
                 f = f.note("Short window: confirm with `headroom watch --duration 1h`.");
             }
             out.push(f);
@@ -649,13 +752,15 @@ impl Rule for FillRate {
                     full.join(", ")
                 )
             };
-            out.push(
-                Finding::new(id, Outcome::Healthy, Scope::Host, title).evidence(
-                    "filesystems measured",
-                    checked.to_string(),
-                    "statvfs",
-                ),
+            let mut h = Finding::new(id, Outcome::Healthy, Scope::Host, title).evidence(
+                "filesystems measured",
+                checked.to_string(),
+                "statvfs",
             );
+            for q in quiet {
+                h = h.note(q);
+            }
+            out.push(h);
         }
         out
     }
@@ -680,6 +785,7 @@ mod tests {
 
     use super::*;
     use crate::collectors::block::{BlockDevice, FsUsage, Mount};
+    use crate::collectors::logs::{LogSource, LogrotateRule, TrackedLog, fs_key, log_key};
     use crate::rules::testkit::Kit;
 
     fn dev(name: &str, rot: bool, sched: &str) -> BlockDevice {
@@ -824,7 +930,204 @@ mod tests {
         assert_eq!(run(600, 86_400.0), Outcome::ConfirmedIssue, "exactly 24 h");
         assert_eq!(run(600, 86_401.0), Outcome::Healthy, "24 h + 1 s");
         assert_eq!(run(600, 0.0), Outcome::ConfirmedIssue, "already full");
+        // No tracked log explains the loss, so a short window cannot give a
+        // deadline.
         let short = run(599, 86_400.0);
-        assert_eq!(short, Outcome::ProbableIssue, "window 1 s short of 10 min");
+        assert_eq!(
+            short,
+            Outcome::InsufficientData,
+            "window 1 s short of 10 min"
+        );
+    }
+
+    const G: f64 = (1u64 << 30) as f64;
+    const LOG: &str = "/var/log/app.log";
+
+    fn app_log(rotation: &[&str], rule: Option<LogrotateRule>) -> TrackedLog {
+        TrackedLog {
+            path: LOG.into(),
+            stat_path: LOG.into(),
+            source: LogSource::VarLog,
+            size: 1 << 20,
+            rotation: rotation.iter().map(|s| s.to_string()).collect(),
+            mount: Some("/".into()),
+            unbounded_container: false,
+            logrotate: rule,
+            last_rotated: None,
+        }
+    }
+
+    fn daily(max_bytes: Option<u64>, period_s: Option<u64>) -> LogrotateRule {
+        LogrotateRule {
+            pattern: LOG.into(),
+            file: "/etc/logrotate.d/app".into(),
+            period_s,
+            max_bytes,
+            ..Default::default()
+        }
+    }
+
+    /// `/` goes through the free-space values `fs` at times `t`, while the
+    /// tracked log (if any) grows by `log_grown` bytes overall.
+    fn fill(k: &mut Kit, t: &[u64], fs: &[f64], log_grown: f64) -> Vec<Finding> {
+        k.inv.logs.filesystems = vec!["/".into()];
+        let fsk = fs_key("/");
+        let size = log_key(LOG, "size");
+        let ino = log_key(LOG, "ino");
+        let n = t.len() - 1;
+        let gauges: Vec<Vec<(&str, f64)>> = (0..=n)
+            .map(|i| {
+                vec![
+                    (fsk.as_str(), fs[i]),
+                    (size.as_str(), 1000.0 + log_grown * i as f64 / n as f64),
+                    (ino.as_str(), 7.0),
+                ]
+            })
+            .collect();
+        let samples: Vec<_> = (0..=n).map(|i| (t[i], &[][..], &gauges[i][..])).collect();
+        k.samples(&samples);
+        k.run(&FillRate)
+    }
+
+    #[test]
+    fn short_burst_not_from_logs_gives_no_deadline() {
+        // 1 GiB of 40 GiB lost in 3 s by something that is not a log (a
+        // backup writing its archive): the projection says ~2 min, but a
+        // burst is not a trend.
+        let mut k = Kit::new();
+        k.inv.logs.tracked = vec![app_log(&[], None)];
+        let f = fill(&mut k, &[0, 3], &[40.0 * G, 39.0 * G], 0.0);
+        assert_eq!(f[0].outcome, Outcome::InsufficientData, "{f:#?}");
+        assert!(
+            f[0].title.contains("not through tracked logs"),
+            "{}",
+            f[0].title
+        );
+        assert!(
+            f[0].notes
+                .iter()
+                .any(|n| n.contains("Not explained by tracked logs"))
+        );
+        assert!(
+            !format!("{f:?}").contains(LOG),
+            "a log that did not grow must not be named: {f:#?}"
+        );
+        // The same loss sustained over 10 min is a real trend, whatever the
+        // cause.
+        let f = fill(&mut k, &[0, 600], &[40.0 * G, 39.0 * G], 0.0);
+        assert_eq!(f[0].outcome, Outcome::ConfirmedIssue, "{f:#?}");
+        assert!(
+            f[0].notes
+                .iter()
+                .any(|n| n.contains("Not explained by tracked logs"))
+        );
+    }
+
+    #[test]
+    fn unrotated_log_explaining_the_loss_gives_a_deadline() {
+        let mut k = Kit::new();
+        k.inv.logs.tracked = vec![app_log(&[], None)];
+        let f = fill(&mut k, &[0, 3], &[40.0 * G, 39.0 * G], G);
+        assert_eq!(f[0].outcome, Outcome::ProbableIssue, "{f:#?}");
+        assert!(f[0].title.contains("fills in about"), "{}", f[0].title);
+        let ev = format!("{:?}", f[0].evidence);
+        assert!(
+            ev.contains(LOG) && ev.contains("/min") && ev.contains("no rotation found"),
+            "{ev}"
+        );
+        assert!(ev.contains("100%"), "{ev}");
+    }
+
+    #[test]
+    fn log_share_boundary() {
+        let mut k = Kit::new();
+        k.inv.logs.tracked = vec![app_log(&[], None)];
+        // Logs account for exactly half of the loss: explained.
+        let f = fill(&mut k, &[0, 3], &[40.0 * G, 39.0 * G], 0.5 * G);
+        assert_eq!(f[0].outcome, Outcome::ProbableIssue, "50%: {f:#?}");
+        // One KiB less: not explained.
+        let f = fill(&mut k, &[0, 3], &[40.0 * G, 39.0 * G], 0.5 * G - 1024.0);
+        assert_eq!(
+            f[0].outcome,
+            Outcome::InsufficientData,
+            "50% - 1 KiB: {f:#?}"
+        );
+    }
+
+    #[test]
+    fn rotation_decides_for_rotated_logs() {
+        // The log grows 1 GiB in 10 min (~144 GiB a day) on 39 GiB free.
+        let run = |rule: LogrotateRule| {
+            let mut k = Kit::new();
+            k.inv.logs.tracked = vec![app_log(&["logrotate"], Some(rule))];
+            fill(&mut k, &[0, 600], &[40.0 * G, 39.0 * G], G)
+        };
+        let f = run(daily(None, Some(86_400)));
+        assert_eq!(
+            f[0].outcome,
+            Outcome::ConfirmedIssue,
+            "daily is too slow: {f:#?}"
+        );
+        assert!(
+            format!("{:?}", f[0].evidence).contains("rotation interval too long"),
+            "{f:#?}"
+        );
+        // Hourly: ~6 GiB between rotations fits in 39 GiB.
+        let f = run(daily(None, Some(3600)));
+        assert_eq!(f[0].outcome, Outcome::Healthy, "hourly keeps up: {f:#?}");
+        assert!(f[0].notes.iter().any(|n| n.contains("LOG-005")), "{f:#?}");
+        // maxsize bounds the file whatever the schedule.
+        let f = run(daily(Some(100 << 20), Some(86_400)));
+        assert_eq!(f[0].outcome, Outcome::Healthy, "maxsize: {f:#?}");
+        // Rotation found without a logrotate rule (engine limit, cron job).
+        let mut k = Kit::new();
+        k.inv.logs.tracked = vec![app_log(&["docker max-size"], None)];
+        let f = fill(&mut k, &[0, 600], &[40.0 * G, 39.0 * G], G);
+        assert_eq!(
+            f[0].outcome,
+            Outcome::Healthy,
+            "bounded by the engine: {f:#?}"
+        );
+    }
+
+    #[test]
+    fn space_freed_during_window_is_not_a_fill() {
+        let mut k = Kit::new();
+        k.inv.logs.tracked = vec![app_log(&[], None)];
+        // A backup writes 2 GiB, then deletes the previous 1.5 GiB archive:
+        // net loss 0.5 GiB in 3 min (~4 h to full), freed 1.5 GiB.
+        let f = fill(
+            &mut k,
+            &[0, 60, 120, 180],
+            &[40.0 * G, 39.0 * G, 38.0 * G, 39.5 * G],
+            0.0,
+        );
+        assert_eq!(f[0].outcome, Outcome::Healthy, "{f:#?}");
+        assert!(
+            f[0].notes
+                .iter()
+                .any(|n| n.contains("went down and back up")),
+            "{f:#?}"
+        );
+        // Freed exactly as much as lost: still a cycle.
+        let f = fill(
+            &mut k,
+            &[0, 600, 1200],
+            &[40.0 * G, 38.0 * G, 39.0 * G],
+            0.0,
+        );
+        assert_eq!(f[0].outcome, Outcome::Healthy, "freed == lost: {f:#?}");
+        // Freed less than lost: a fill with noise.
+        let f = fill(
+            &mut k,
+            &[0, 600, 1200],
+            &[40.0 * G, 38.0 * G, 39.0 * G - 1024.0],
+            0.0,
+        );
+        assert_eq!(
+            f[0].outcome,
+            Outcome::ConfirmedIssue,
+            "freed < lost: {f:#?}"
+        );
     }
 }

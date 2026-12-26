@@ -853,12 +853,13 @@ fn flush_asks_first_and_refuses_without_a_terminal() {
     // --yes works without a terminal; --all and --older-than conflict.
     save();
     assert!(
-        headroom(&home.0, &["flush", "--yes", "--older-than", "1d"])
+        headroom(&home.0, &["flush", "--yes", "--older-than", "3650d"])
             .status
             .success()
     );
-    // The fixture review carries the fixture's fixed clock (2026-12-25), so
-    // it is newer than "1 day ago" and must survive --older-than.
+    // The fixture review carries the fixture's fixed clock (2026-12-25) while
+    // the cutoff uses the real clock, so the age must be large enough to stay
+    // true for years: 3650 days is the largest --older-than accepts.
     assert_eq!(review_count(&home.0), 1);
     let both = headroom(&home.0, &["flush", "--all", "--older-than", "1d"]);
     assert_eq!(both.status.code(), Some(2));

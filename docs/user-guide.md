@@ -618,8 +618,19 @@ without a size limit: a service that floods syslog can fill `/var/log`
 between two rotations. When a filesystem is nearly full, `IO-004` also
 names its largest log files.
 
-`IO-005` reports any filesystem that fills within 24 hours, whatever the
-cause.
+`IO-005` reports any filesystem that fills within 24 hours. It first
+checks where the space went:
+
+- if tracked logs that rotation does not contain explain the loss, it
+  gives a deadline and names those logs with their rate per minute;
+- if rotation keeps up with the logs that grew, it does not report it
+  (LOG-005 covers rotation that is too slow);
+- if logs do not explain it, a short `inspect` window reports
+  `[LIMITED]` instead of a deadline, because a backup or a dump writing
+  for a few seconds is a burst, not a trend. A `watch` of 10 minutes or
+  more reports the deadline whatever the cause;
+- if free space came back during the window (a job that writes, then
+  deletes), it is not a fill.
 
 ## 13. Containers, VMs and cgroups
 

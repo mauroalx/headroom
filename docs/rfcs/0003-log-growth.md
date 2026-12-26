@@ -231,12 +231,12 @@ urgency. headroom records the available space of each real filesystem
 | Outcome | Condition |
 |---|---|
 | `confirmed_issue` | The filesystem fills within 24 hours at the rate observed over a window of at least 10 minutes |
-| `probable_issue` | The filesystem fills within 24 hours at the rate observed over a shorter window |
-| `healthy` | Space is stable or shrinking, or lasts beyond 24 hours |
-| `insufficient_data` | No window |
+| `probable_issue` | The filesystem fills within 24 hours at the rate observed over a shorter window, and tracked logs that rotation does not contain explain the loss |
+| `healthy` | Space is stable or growing, lasts beyond 24 hours, came back during the window, or goes to logs whose rotation keeps up |
+| `insufficient_data` | No window, or a short window whose loss tracked logs do not explain |
 
-When LOG-001 or LOG-004 found unrotated growth on the same filesystem, the
-finding names them as likely causes.
+The decision per filesystem is amended below (see "Amendment: IO-005
+attributes the loss").
 
 ### Plans that touch logs are marked as risky
 
@@ -403,3 +403,41 @@ Also during implementation: files named `<digits>.log` held open by a
 process are not treated as logs. They are write-ahead logs of embedded
 LevelDB/RocksDB stores (browsers, Electron apps), which compact
 themselves.
+
+## Amendment: IO-005 attributes the loss (accepted 2026-12-26)
+
+**Problem.** IO-005 extrapolated the free-space loss of a short window
+into a deadline whatever its cause. A backup writing its archive for a few
+seconds was reported as "fills in about 1h", and the finding listed every
+unrotated log on the filesystem, even ones that had not grown, so the
+reader blamed logs. A burst is not a trend.
+
+**Decision.** For each filesystem that would fill within 24 hours at the
+observed rate, IO-005 compares the loss with the growth of the tracked
+logs on that filesystem during the same window, then decides:
+
+| Situation | Outcome |
+|---|---|
+| Free space went back up during the window by at least as much as was lost (a job that writes, then deletes) | `healthy`, with a note |
+| Tracked logs explain at least 50% of the loss, and at least 50% of that log growth escapes rotation | `probable_issue` on a short window, `confirmed_issue` on 10 minutes or more |
+| Tracked logs explain at least 50% of the loss, but rotation contains most of it | `healthy`, with a note pointing to LOG-005 |
+| Tracked logs do not explain the loss, short window | `insufficient_data`: a burst cannot be extrapolated; confirm with `watch` |
+| Tracked logs do not explain the loss, 10 minutes or more | `confirmed_issue`: a sustained trend is real whatever the cause, and the finding says it is not logs |
+
+A log's growth *escapes rotation* when no rotation is found for it, or
+when its logrotate rule rotates on a schedule with no `size`/`maxsize`
+and one interval of the measured growth is at least the free space (the
+same test LOG-005 uses). Rotation by the container engine, by PM2 or by a
+size-bounded logrotate rule contains it.
+
+The finding shows the loss and each grown log as a rate per minute, the
+share of the loss the logs explain, and only logs that grew; a log that
+merely exists on the filesystem is no longer named. LOG-001 also shows its
+growth as a rate per minute.
+
+**Tests.** A 3 s window losing 1 GiB of 40 GiB with no log growth gives
+`insufficient_data`; the same over 10 minutes gives `confirmed_issue`; an
+unrotated log explaining the loss gives `probable_issue`; the 50% share at
+its boundary and 1 KiB below; daily, hourly and maxsize logrotate rules
+and engine rotation; free space that comes back at, above and just below
+the loss.
