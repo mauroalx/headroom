@@ -4,75 +4,93 @@
 
 # headroom
 
-**Find the limits that take a Linux server down while CPU and memory still look fine.**
+**Find the Linux limits that stop a service while CPU and memory still look fine.**
 
-Evidence-based production-readiness diagnostics: read-only, local, one static binary.
+A read-only diagnostic for production Linux servers. It checks the queues, limits and quotas
+your services depend on, shows the evidence for each finding, and writes a plan of what to change.
+One static binary, no agent.
 
 ![status: alpha](https://img.shields.io/badge/status-alpha-orange)
 ![license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)
-![written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
-![platform: Linux](https://img.shields.io/badge/platform-Linux-2e7d32)
+![platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-2e7d32)
 
-[User guide](docs/user-guide.md) · [What it checks](#what-it-checks) · [Supported systems](#supported-systems) · [Roadmap](#roadmap) · [Architecture](docs/architecture.md) · [RFCs](docs/rfcs/README.md) · [Contributing](CONTRIBUTING.md)
+[Install](#install) · [Quick start](#quick-start) · [Where it helps](#where-headroom-can-help) · [Evidence](#evidence-from-controlled-experiments) · [Limitations](#limitations) · [User guide](docs/user-guide.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
 ---
 
-Under load, a service often fails while CPU and memory still look fine. The
-limit that actually stops it is somewhere less visible:
+Your application passes its tests. In production, under a burst of users, some requests time out
+or connections hang, and the server looks fine: CPU mostly idle, memory available. The limit
+that is being hit is somewhere less visible, often in a layer the application team never
+configured:
 
-- a 1024 open-file limit inherited from systemd;
-- an accept queue sized by the framework, not by the kernel;
-- a conntrack table at 95%;
-- a container CPU quota throttling a runtime that runs in bursts;
-- a hypervisor taking CPU time away from the guest.
+- a service started by systemd with the default limit of 1,024 open files, even though
+  `limits.conf` says 65,536;
+- a TCP accept queue that fills faster than the application accepts connections;
+- a container or systemd unit throttled by its CPU quota while the host is idle;
+- a full connection-tracking table dropping new connections;
+- logs with no rotation filling the disk.
 
-headroom finds these limits. It reads the kernel's own counters and traces
-each limit back to where it is set: kernel, systemd, unit, container,
-application. It then watches the host for a few seconds to catch drops and
-throttling while they happen, and reports what it saw, what it could not
-see, and what you could change.
+headroom looks for these limits on the server itself. It reads the kernel's counters and the
+configuration of systemd, cgroups and the container engine, observes the host for a few seconds
+(or for hours with `watch`) to catch drops and throttling as they happen, and reports what it
+found, what it could not see, and what you could change. Its diagnostic commands change nothing
+on the system.
+
+In a lab run, a server that accepted connections more slowly than they arrived left most clients
+waiting while the machine was almost idle:
+
+| | Slow `accept()` | Same load, fixed |
+|---|---|---|
+| VM CPU utilization | 1.0 % | 1.9 % |
+| Connection attempts not served within 10 s | 91.8 % | 0.0 % |
+
+<sub>Medians of five lab runs: 300 connections/s on loopback against a server that waits 10 ms after
+each `accept()` (an artificial delay), then the same load without the delay. Not production data;
+details, raw data and scripts in [headroom-lab, scenario A3](https://github.com/mauroalx/headroom-lab/tree/article-v2-data).</sub>
+
+## What it looks like
+
+A service hit its open-file limit on a test VM ([scenario B of headroom-lab](https://github.com/mauroalx/headroom-lab/tree/article-v2-data)).
+headroom names the process, shows each level that sets the limit, and explains why
+`limits.conf` did not apply:
 
 ```text
-$ sudo headroom inspect
-── NET
-  ✗ [FAIL] TCP accept queue drops on :7547: +14,200 (2,840/s)  NET-001
-      Cause: the application's own listen() backlog is the limit.
-      ListenOverflows: +14,200 (2,840/s)  [/proc/net/netstat]
-      accept queue peak (Recv-Q): 2,049  [inet_diag]
-      effective backlog (Send-Q): 2,048  [inet_diag]
-      net.core.somaxconn: 65,535  [/proc/sys/net/core/somaxconn]
+$ sudo headroom inspect --window 10s
+hlab-a · Debian GNU/Linux 13 (trixie) · kernel 6.12.122+deb13-cloud-amd64 · 4 CPU · 3.8 GiB · kvm guest · cgroup v2
+2026-12-26T19:07:43Z · 10s observation window, 2 samples
+Running as root: full inspection
+
+Summary: 1 FAIL · 5 RISK · 2 LIMITED · 36 OK  (10 not applicable)
+
 ── FD
-  ✗ [FAIL] uvicorn at 98% of its open-file limit  FD-001
-      open descriptors: 1,000  [/proc/<pid>/fd]
+  ✗ [FAIL] python3 at 100% of its open-file limit  FD-001
+      Once the soft limit is reached, accept() and open() fail with EMFILE.
+      open descriptors: 1,024  [/proc/<pid>/fd]
       soft limit (Max open files): 1,024  [/proc/<pid>/limits]
+      kernel per-process ceiling (fs.nr_open): 1,073,741,816  [/proc/sys/fs/nr_open]
       systemd DefaultLimitNOFILE (built-in): 1,024:524,288  [systemd default]
-      gateway.service LimitNOFILE: not set (inherits manager default)
+      hlab-fd-B1-1.service LimitNOFILE: not set (inherits manager default)  [unit file not found]
+  ▲ [RISK] python3 runs with nofile 1,024 although limits.conf sets 65,536  FD-003
+      limits.conf is applied by PAM at login only; systemd services ignore it. Set LimitNOFILE=
+      on the unit instead.
 ```
 
-<sub>Output from the `tests/fixtures/gateway-7547` scenario, shortened.</sub>
+`headroom plan` turns the findings into steps, with the reason, side effects and restarts:
 
-## Principles
+```text
+━━ Step 1. Raise the open-file limit of python3 to 65,536 [FD-001]
+Side effects & risks:
+  - Some software (select()-based code) misbehaves with descriptors above 1024; confirm the
+    application uses poll/epoll.
+  - Restart: hlab-fd-B1-1.service must be restarted; active connections will be dropped
+What to do:
+  - [Service] LimitNOFILE=65536 for hlab-fd-B1-1.service (override file below).
+```
 
-- **Evidence first.** Every finding shows the values it is based on and
-  where they were read. No kernel or OS change is suggested without
-  checking it against this host's topology, memory, cgroups, systemd
-  configuration, workloads and counters.
-- **Not seen is not healthy.** A check that could not run is reported as a
-  blind spot (`[PERM]`, `[LIMITED]`), never as a pass. A default value that
-  causes no saturation and carries no risk is not reported as an error.
-- **Read-only.** headroom never writes to `/etc`, `/proc/sys` or `/sys`,
-  never restarts anything, and starts no other programs. Plans are text for
-  you to review and apply.
-- **Local and deterministic.** Inspection makes no network requests, and
-  there is no telemetry and no machine learning. The same input gives the
-  same output. The only request headroom makes on its own is a daily check
-  for a newer release, at an interactive terminal; it sends nothing about
-  the host, and `HEADROOM_NO_UPDATE_CHECK=1` turns it off.
-
-headroom is a diagnostic tool and a starting point for tuning. It does not
-replace an experienced SRE or real capacity planning.
+<sub>Real output from that run, shortened. In 0.3.1 the plan's printed verification step uses the
+process ID from before the restart ([#21](https://github.com/mauroalx/headroom/issues/21)).</sub>
 
 ## Install
 
@@ -84,33 +102,44 @@ a failed download or a checksum mismatch stops before anything is installed:
 V=0.3.1   # see https://github.com/mauroalx/headroom/releases
 A=headroom-$V-x86_64-linux-musl
 U=https://github.com/mauroalx/headroom/releases/download/v$V
-cd "$(mktemp -d)" \
+T=$(mktemp -d) && [ -d "$T" ] && (
+  cd "$T" \
   && curl -fLO "$U/$A.tar.gz" \
   && curl -fLO "$U/SHA256SUMS" \
   && grep "  $A.tar.gz\$" SHA256SUMS | sha256sum -c - \
   && tar -xzf "$A.tar.gz" \
   && sudo install -m755 "$A/headroom" /usr/local/bin/
+)
 ```
 
-`sha256sum -c -` fails if the archive does not match or is not listed in
-`SHA256SUMS`. Without root, install it for your user instead (make sure
+Nothing is installed if the temporary directory cannot be created, a download
+fails, or the archive does not match or is not listed in `SHA256SUMS`. Without root, install it for your user instead (make sure
 `~/.local/bin` is on your `PATH`) by replacing the last line with:
 
 ```sh
   && install -D -m755 "$A/headroom" ~/.local/bin/headroom
 ```
 
-The binary is installed, not run, from the temporary directory, so a `/tmp`
+The steps run in a subshell, so your current directory does not change. The
+binary is installed, not run, from the temporary directory, so a `/tmp`
 mounted with `noexec` does not matter here; do not run it in place there.
 
 When you are done (including the optional check below), remove the
-temporary directory: `d=$PWD; cd && rm -rf "$d"`.
+temporary directory. This removes `$T` only if it is a directory that
+`mktemp -d` could have created:
+
+```sh
+case "$T" in
+  "${TMPDIR:-/tmp}"/tmp.*) rm -rf -- "$T" ;;
+  *) echo "not removing '$T'" ;;
+esac
+```
 
 To also check that the archive was built by this repository's release
 workflow from a tagged commit (needs the GitHub CLI):
 
 ```sh
-gh attestation verify "$A.tar.gz" --repo mauroalx/headroom
+gh attestation verify "$T/$A.tar.gz" --repo mauroalx/headroom
 ```
 
 To update later: `sudo headroom update` downloads the new release and
@@ -126,43 +155,88 @@ To build from source instead, see [Building from source](#building-from-source).
 
 ```sh
 headroom inspect                # what an ordinary user can see; gaps marked [PERM]
-sudo headroom inspect           # full coverage
+sudo headroom inspect           # maximum available coverage
 sudo headroom plan latest       # step-by-step remediation for that review
 ```
 
-Then, after changing something:
+After changing something, observe again and compare:
 
 ```sh
+sudo headroom reviews                          # find the ID of the earlier review
 sudo headroom inspect --tag after
-sudo headroom review diff <before-id> latest
+sudo headroom review diff BEFORE_ID latest       # BEFORE_ID: that ID, a unique prefix or suffix
 ```
 
-For problems that come and go, observe over a longer period:
+For problems that come and go, observe while real traffic runs:
 
 ```sh
 sudo headroom watch --duration 24h --detach
 sudo headroom watch status
 ```
 
-Campaigns store raw samples; when you are done, `sudo headroom flush`
-deletes stored reviews and finished campaigns after asking for
+Reviews are stored per user: with `sudo` in `/var/lib/headroom`, without it in
+`~/.local/state/headroom`. Use `sudo` consistently for the commands that read them. When you are
+done, `sudo headroom flush` deletes stored reviews and finished campaigns after asking for
 confirmation.
 
-The [user guide](docs/user-guide.md) covers every command and option,
-reading the output, privileges, plans, JSON output and troubleshooting.
+The [user guide](docs/user-guide.md) covers every command and option, reading the output,
+privileges, plans, JSON output and troubleshooting.
+
+## Where headroom can help
+
+headroom checks the **Linux side** of these workloads: the limits, queues and quotas they run
+into on the host. It does not connect to the applications or read their internal metrics. A few
+servers are recognised by their process name so that advice fits them (for example the backlog
+setting of Node.js, Python ASGI/WSGI servers, nginx, HAProxy and Redis, one process per
+connection in PostgreSQL); that is not an integration with the application.
+
+| Workload | What users notice | What headroom checks on the host | Not covered |
+|---|---|---|---|
+| REST APIs and backends | Timeouts and resets under bursts; "too many open files" | Accept-queue drops and backlog sizing, per-process open-file limits, ephemeral ports and `TIME_WAIT`, CPU quotas | Request latency, error rates, connection pools inside the application |
+| Web applications and ERPs | Slow pages at peak hours, failed background jobs | Open-file limits (php-fpm workers grouped), memory pressure and OOM kills, disk space and I/O, logs without rotation | Application and database tuning |
+| Reverse proxies (nginx, HAProxy) | 502/504, upstream connect errors | Open-file limits, ephemeral ports to upstreams, accept queues | Proxy settings such as `worker_connections`, upstream health |
+| Databases | Latency spikes, failed background saves, OOM kills | Fork snapshots against memory overcommit (Redis), transparent huge pages, `vm.max_map_count` (MongoDB, Elasticsearch), open-file limits (PostgreSQL), memory pressure, disk | Queries, locks, `max_connections`, replication |
+| DNS resolvers and authoritative servers | Timeouts, retries, SERVFAIL under load | Connection tracking, softnet and interface drops, CPU and memory | **UDP socket receive-buffer drops are not checked in 0.3.1**; resolver statistics |
+| VPNs | Packet loss and stalls on the tunnel host | Connection tracking, softnet and interface drops, interrupt concentration, CPU | UDP socket buffers (as above), tunnel and crypto metrics |
+| Monitoring (Zabbix, Grafana) | Gaps in graphs, delayed alerts | Open-file limits, connection tracking, disk growth and log rotation, memory | Pollers, internal queues, the database behind them |
+| ACS and IoT platforms | Devices failing to reconnect after an outage or a mass reboot | Accept queues and open-file limits under many long-lived connections, connection tracking, CPU quotas | Protocol sessions (CWMP, MQTT), device-side behaviour |
+| Containers (Docker) | Throttled or OOM-killed containers, full disks | CPU quota throttling, memory limits and OOM kills, container `--ulimit`, json-file logs without rotation | Orchestration, application metrics |
+
+## Evidence from controlled experiments
+
+headroom 0.3.1 was evaluated in a disposable VM against answers written down before each run.
+The scripts, every run (including excluded and negative ones) and the analysis are in
+[headroom-lab, tag `article-v2-data`](https://github.com/mauroalx/headroom-lab/tree/article-v2-data).
+These are lab results on one kernel (6.12) over loopback, not measurements from production.
+
+| Scenario | What was reproduced | Runs scored | Matched the expected answer |
+|---|---|---|---|
+| Open-file limit | A systemd service at its default limit while `limits.conf` says 65,536 | 9 | 9 |
+| CPU quota | A service throttled by `CPUQuota` while the VM was under 10 % busy | 12 | 12 |
+| Accept queue | Overflows caused by the kernel cap, the application's backlog, or a slow `accept()` | 25 | 10 (healthy controls); drops detected in all 15 failing runs, cause not named in 10, wrong cause in 5 |
+
+Detecting a problem and naming its cause are different results. Where the evidence is a
+per-object counter (a process's descriptors and limit, a cgroup's throttling), headroom matched
+in every scored run. For accept queues it detected the drops but did not attribute their cause
+reliably: see [#20](https://github.com/mauroalx/headroom/issues/20). Treat its accept-queue
+findings as "drops are happening here" and confirm the cause before changing settings.
 
 ## What it does
 
 | | |
 |---|---|
-| **Inspect** | Inventory of limits and configuration, plus a short two-sample observation that catches live drops, throttling and OOM kills |
-| **Watch** | Observation campaigns from 10 seconds to 30 days, low overhead, in the foreground or background, recoverable after a crash or reboot |
-| **Explain** | Seven outcomes (confirmed, probable, structural risk, permission denied, insufficient data, healthy, not applicable), each with its evidence and source |
-| **Plan** | A remediation blueprint with reasons, side effects, restarts, install and revert commands, merged sysctl, systemd, modprobe, logrotate and journald files (log steps marked `[RISK]`), and a read-only `verify.sh` |
+| **Inspect** | Inventory of limits and configuration, plus a short observation that catches live drops, throttling and OOM kills |
+| **Watch** | Observation campaigns from 10 seconds to 30 days, in the foreground or background, recoverable after a crash or reboot |
+| **Explain** | Seven outcomes (confirmed, probable, structural risk, permission denied, insufficient data, healthy, not applicable), each with its evidence and source; `headroom rules explain <ID>` gives the exact criteria |
+| **Plan** | Steps with reasons, side effects, restarts, install and revert commands, merged sysctl, systemd, modprobe, logrotate and journald files (log steps marked `[RISK]`), and a read-only `verify.sh` |
 | **Compare** | `review diff` sorts every finding into resolved, regressed, persisting, unverified and more |
 | **Share** | `--redact` removes hostnames, public IPs and secret-looking values; `--json` for automation |
 
-## What it checks
+The usual loop: `inspect` (or `watch` under real traffic) → read the findings → `plan` → you apply
+the changes you agree with → `inspect` again → `review diff`.
+
+<details>
+<summary><b>What it checks</b>: 39 rules in 9 areas</summary>
 
 | Domain | Rules |
 |---|---|
@@ -176,10 +250,52 @@ reading the output, privileges, plans, JSON output and troubleshooting.
 | Virtualization | `VIRT-001` steal time · `VIRT-002` clocksource · `VIRT-003` limits only the hypervisor or provider can see |
 | Containers | `CONTAINER-001` engine visibility · `CONTAINER-002` per-container limits and OOM kills |
 
-`headroom rules explain <ID>` prints the exact criteria, data sources and
-references of each rule. Several rules take the workload into account; for
-example, PostgreSQL and sshd use one process per connection, and prefork
-servers such as nginx run a master process and workers.
+`headroom rules explain <ID>` prints the exact criteria, data sources and references of each
+rule. Several rules take the workload into account; for example, PostgreSQL and sshd use one
+process per connection, and prefork servers such as nginx run a master process and workers.
+
+</details>
+
+## Limitations
+
+Known limits of 0.3.1:
+
+- **Accept-queue cause attribution** (`NET-001`) is unreliable: in the lab it named the kernel
+  cap when the application was too slow to accept ([#20](https://github.com/mauroalx/headroom/issues/20)),
+  and it could not name a cause for overflows from bursts shorter than its sampling interval.
+- **Sampling.** `inspect` compares two samples and `watch` samples at intervals of 1 s or more.
+  Events shorter than that can be counted without being attributed to a socket or process.
+- **UDP** socket buffer drops are not checked yet, which matters for DNS, VPNs and flow
+  collectors.
+- **Plan verification** prints a process ID that changes after the restart the plan asks for
+  ([#21](https://github.com/mauroalx/headroom/issues/21)); the generated `verify.sh` is not affected.
+- **No application metrics.** headroom sees the host, not request latency or errors inside the
+  application.
+- **Platforms.** x86_64 only; cgroup v1 tested on fixtures only; running inside a container is not
+  supported. See [Supported systems](#supported-systems).
+
+Not seen is not healthy: a check that could not run is reported as `[PERM]` or `[LIMITED]`, never
+as a pass. headroom is a diagnostic tool and a starting point for tuning; it does not replace an
+experienced SRE or capacity planning.
+
+## Permissions and safety
+
+- **Read-only diagnosis.** The diagnostic commands (`inspect`, `watch`, `reviews`, `review`,
+  `plan`, `rules`) never write to `/etc`, `/proc/sys` or `/sys`, never restart anything, and start
+  no other programs. They write only headroom's own review store, and `plan --output-dir` writes
+  files only to the directory you give it. Plans are text for you to review and apply.
+- **Maintenance commands change things, and only when you run them.** `update` replaces the
+  headroom binary after verifying the release's signature and checksum, `uninstall` removes it
+  (`--purge` also removes headroom's own data), and `flush` deletes stored reviews. Each asks for
+  confirmation unless you pass `--yes`.
+- **Privileges.** It runs as any user. Root gives the maximum coverage the kernel,
+  the init system and the container engine make available; `CAP_SYS_PTRACE` alone unlocks the
+  process checks. Without them, the checks it cannot run are listed as blind spots.
+- **Local.** Inspection makes no network requests; there is no telemetry. The only request
+  headroom makes on its own is a daily check for a newer release, at an interactive terminal; it
+  sends nothing about the host, and `HEADROOM_NO_UPDATE_CHECK=1` turns it off.
+- **Evidence first.** Every finding shows the values it is based on and where they were read. A
+  default value that causes no saturation and carries no risk is not reported as an error.
 
 ## Supported systems
 
@@ -192,7 +308,7 @@ servers such as nginx run a master process and workers.
 | Init system | systemd is used to trace limits to units and to generate overrides. On other init systems the limits are still checked, but the plan cannot point to a unit file. |
 | Container engines | Docker, through its API socket. Podman's Docker-compatible socket is detected but not yet tested. |
 | Virtualization | Bare metal and VM guests (KVM tested). Running inside a container is not supported. |
-| Privileges | Runs as any user; root gives full coverage, and `CAP_SYS_PTRACE` alone unlocks the process checks. |
+| Privileges | Runs as any user; root gives the maximum available coverage, and `CAP_SYS_PTRACE` alone unlocks the process checks. |
 
 A 3 s `inspect` uses about 100 ms of CPU and under 10 MiB of memory on a
 20-thread laptop, and about 600 ms and 12 MiB at peak on a 64-CPU server
@@ -235,15 +351,21 @@ make check            # format, lint, tests
 
 See the [user guide](docs/user-guide.md#1-install) for details.
 
+## Documentation
+
+- [User guide](docs/user-guide.md): every command and option, reading the output, plans, troubleshooting
+- [Architecture](docs/architecture.md)
+- [Writing rules](docs/writing-rules.md) and [extending headroom](docs/extending.md)
+- [RFCs](docs/rfcs/README.md): design decisions and the process for changes that affect users
+- [headroom-lab](https://github.com/mauroalx/headroom-lab/tree/article-v2-data): experiments behind the evidence above
+
 ## Contributing
 
 Bug reports about wrong findings are the most valuable contribution:
 [open an issue](https://github.com/mauroalx/headroom/issues/new/choose). Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first. New rules are self-contained
-(one struct, one metadata block and unit tests); see
-[docs/writing-rules.md](docs/writing-rules.md). To add support for a new
-workload or a new kind of check, start with
-[docs/extending.md](docs/extending.md).
+[CONTRIBUTING.md](CONTRIBUTING.md) first. New rules are self-contained (one struct, one metadata
+block and unit tests); see [docs/writing-rules.md](docs/writing-rules.md). To add support for a
+new workload or a new kind of check, start with [docs/extending.md](docs/extending.md).
 
 ## License
 
